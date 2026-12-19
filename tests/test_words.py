@@ -291,6 +291,42 @@ def test_align_tokens_falls_back_when_tokens_exceed_dp_split_cap():
         assert (wy0, wy1) == (10, 40)
 
 
+def test_refined_word_boxes_and_tighter_variant_handle_unalignable_dp():
+    from ocrmypdf_nuqta.words import WordBox, _tighter_variant, word_boxes_for_line
+
+    tokens = ['واحد', 'اثنان', 'ثلاثة', 'أربعة', 'خمسة']
+    line_text = ' '.join(tokens)
+    # One continuous ink blob -> m=1 segment, n=5 tokens (n > 4*m).
+    image = blob_image([(100, 40, 200)], width=400, height=120)
+    page_binary = binary_of(image)
+    line_bbox = (90, 30, 310, 74)
+
+    words, aligned, seg_count = refined_word_boxes(line_text, line_bbox, page_binary)
+    assert aligned is False
+    assert seg_count == 1
+    assert [w.text for w in words] == tokens
+    for word in words:
+        wx0, wy0, wx1, wy1 = word.bbox
+        assert line_bbox[0] <= wx0 < wx1 <= line_bbox[2]
+        assert (wy0, wy1) == (line_bbox[1], line_bbox[3])
+
+    # Calling _tighter_variant directly with best_cost=inf (NEG) and unalignable
+    # tighter candidates must skip them cleanly and return the fallback best unchanged.
+    fallback_words, fallback_aligned = word_boxes_for_line(line_text, line_bbox, [])
+    assert fallback_aligned is False
+    initial_best = (len(tokens) - 1, fallback_words, 1)
+    best, best_cost = _tighter_variant(
+        line_text, line_bbox, page_binary, tokens, 'rtl', initial_best, float('inf')
+    )
+    assert best == initial_best
+    assert best_cost == float('inf')
+    assert all(isinstance(w, WordBox) for w in best[1])
+    for word in best[1]:
+        wx0, wy0, wx1, wy1 = word.bbox
+        assert line_bbox[0] <= wx0 < wx1 <= line_bbox[2]
+        assert (wy0, wy1) == (line_bbox[1], line_bbox[3])
+
+
 def test_line_segments_splits_at_gaps():
     image = blob_image([(80, 40, 60), (200, 40, 40), (300, 40, 60)])
     segments = line_segments(binary_of(image), (70, 30, 380, 74))
