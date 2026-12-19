@@ -272,6 +272,25 @@ def test_align_tokens_distributes_when_counts_differ():
     assert boxes[0][0] > boxes[1][0]
 
 
+def test_align_tokens_falls_back_when_tokens_exceed_dp_split_cap():
+    from ocrmypdf_nuqta.words import Segment, word_boxes_for_line
+
+    tokens = ['واحد', 'اثنان', 'ثلاثة', 'أربعة', 'خمسة']
+    segments = [Segment(100, 300)]
+
+    boxes, cost = align_tokens(tokens, segments, direction='rtl')
+    assert cost == float('inf')
+    assert boxes == [None] * len(tokens)
+
+    words, aligned = word_boxes_for_line(' '.join(tokens), (80, 10, 320, 40), segments)
+    assert aligned is False
+    assert [w.text for w in words] == tokens
+    for word in words:
+        wx0, wy0, wx1, wy1 = word.bbox
+        assert 80 <= wx0 < wx1 <= 320
+        assert (wy0, wy1) == (10, 40)
+
+
 def test_line_segments_splits_at_gaps():
     image = blob_image([(80, 40, 60), (200, 40, 40), (300, 40, 60)])
     segments = line_segments(binary_of(image), (70, 30, 380, 74))
