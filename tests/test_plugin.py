@@ -146,6 +146,68 @@ def test_check_options_forces_one_worker_and_validates_device(monkeypatch):
         plugin.check_options(options(nuqta=plugin.NuqtaOptions(enabled=True, backend='vllm')))
 
 
+def test_nuqta_flag_sets_ocr_engine_and_skips_tesseract_hooks(monkeypatch):
+    from ocrmypdf.builtin_plugins import tesseract_ocr
+
+    monkeypatch.setenv('PATH', '')
+    large_image = Image.new('RGB', (200, 200), 'white')
+    large_image.info['dpi'] = (200, 200)
+    downsample_args = ['--tesseract-downsample-above', '100']
+
+    # Convenience --nuqta and --nuqta-* flags must switch ocr_engine from 'auto' to 'nuqta'
+    for argv in (
+        ['--nuqta', *downsample_args, 'in.pdf', 'out.pdf'],
+        ['--nuqta-model', '4B', *downsample_args, 'in.pdf', 'out.pdf'],
+    ):
+        opts, pm = get_options_and_plugins(argv)
+        assert opts.ocr_engine == 'auto'
+        pm.check_options(options=opts)
+        assert opts.ocr_engine == 'nuqta'
+        filtered = tesseract_ocr.filter_ocr_image(SimpleNamespace(options=opts), large_image)
+        assert filtered.size == (200, 200)
+
+    # Explicit --ocr-engine nuqta behaves the same way
+    opts_explicit, pm_explicit = get_options_and_plugins(
+        ['--ocr-engine', 'nuqta', *downsample_args, 'in.pdf', 'out.pdf']
+    )
+    pm_explicit.check_options(options=opts_explicit)
+    assert opts_explicit.ocr_engine == 'nuqta'
+    assert tesseract_ocr.filter_ocr_image(SimpleNamespace(options=opts_explicit), large_image).size == (200, 200)
+
+    # Default Tesseract path keeps ocr_engine='auto', requires tesseract on PATH, and downsamples
+    opts_default, pm_default = get_options_and_plugins([*downsample_args, 'in.pdf', 'out.pdf'])
+    assert opts_default.ocr_engine == 'auto'
+    with pytest.raises(MissingDependencyError, match='tesseract'):
+        pm_default.check_options(options=opts_default)
+    downsampled = tesseract_ocr.filter_ocr_image(SimpleNamespace(options=opts_default), large_image)
+    assert downsampled.size == (100, 100)
+
+
+def test_nuqta_flag_runs_pipeline_without_tesseract_on_path(tmp_path, monkeypatch):
+    pytest.importorskip('cv2')
+    sample_png = tmp_path / 'page.png'
+    text_image(line_ys=(120, 240), size=(600, 400)).save(sample_png, dpi=(200, 200))
+    sample_pdf = tmp_path / 'in.pdf'
+    sample_pdf.write_bytes(img2pdf.convert(str(sample_png)))
+    out_pdf = tmp_path / 'out.pdf'
+
+    monkeypatch.setenv('PATH', '')
+    monkeypatch.setattr(plugin, '_load_ocr', lambda opts: FakeNuqta(['سَطْرٌ أَوَّلٌ', 'سَطْرٌ ثَانٍ']))
+
+    exit_code = ocrmypdf.ocr(
+        sample_pdf,
+        out_pdf,
+        nuqta_enabled=True,
+        language=['ara'],
+        output_type='pdf',
+        optimize=0,
+        progress_bar=False,
+        jobs=1,
+    )
+    assert exit_code == ocrmypdf.ExitCode.ok
+    assert out_pdf.exists()
+
+
 def test_engine_metadata_and_languages():
     opts = options(nuqta=plugin.NuqtaOptions(model='4B'))
     engine = plugin.NuqtaOcrEngine()
@@ -156,6 +218,15 @@ def test_engine_metadata_and_languages():
     assert {'ara', 'eng'} <= engine.languages(opts)
     assert engine.get_orientation(Path('dummy.png'), opts) == plugin.OrientationConfidence(0, 0.0)
     assert engine.get_deskew(Path('dummy.png'), opts) == 0.0
+
+
+def test_version_matches_pyproject():
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[1] / 'pyproject.toml'
+    with pyproject.open('rb') as fp:
+        data = tomllib.load(fp)
+    assert plugin.__version__ == data['project']['version']
 
 
 def test_generate_hocr_writes_word_level_boxes(tmp_path, monkeypatch):
@@ -216,6 +287,34 @@ def test_generate_hocr_reuses_one_model(tmp_path, monkeypatch):
         )
     assert len(loads) == 1
     assert len(fake.calls) == 2
+
+
+def test_get_model_reuses_cached_model_across_auto_and_resolved_backend(monkeypatch):
+    loads = []
+    fake = FakeNuqta()
+
+    def load(opts):
+        loads.append(opts)
+        return fake
+
+    monkeypatch.setattr(plugin, '_load_ocr', load)
+
+    # CPU: 'auto' resolves to 'transformers'
+    monkeypatch.setitem(sys.modules, 'torch', _FakeTorch(_FakeCuda(available=False)))
+    m_auto_cpu = plugin._get_model(options(nuqta=plugin.NuqtaOptions(device='cpu', backend='auto')))
+    m_tf_cpu = plugin._get_model(options(nuqta=plugin.NuqtaOptions(device='cpu', backend='transformers')))
+    assert m_auto_cpu is m_tf_cpu
+    assert len(loads) == 1
+
+    # CUDA with vllm installed: 'auto' resolves to 'vllm'
+    plugin._MODELS.clear()
+    loads.clear()
+    monkeypatch.setitem(sys.modules, 'torch', _FakeTorch(_FakeCuda(available=True, bf16=True)))
+    monkeypatch.setattr(plugin.importlib.util, 'find_spec', lambda name: object() if name == 'vllm' else None)
+    m_auto_gpu = plugin._get_model(options(nuqta=plugin.NuqtaOptions(device='cuda', backend='auto')))
+    m_vllm_gpu = plugin._get_model(options(nuqta=plugin.NuqtaOptions(device='cuda', backend='vllm')))
+    assert m_auto_gpu is m_vllm_gpu
+    assert len(loads) == 1
 
 
 def test_generate_hocr_missing_layout_deps_error(tmp_path, monkeypatch):

@@ -1,12 +1,12 @@
 # ocrmypdf-nuqta
 
-[![PyPI version](https://img.shields.io/pypi/v/ocrmypdf-nuqta.svg)](https://pypi.org/project/ocrmypdf-nuqta/0.1.0/)
-[![Python >=3.11](https://img.shields.io/pypi/pyversions/ocrmypdf-nuqta.svg)](https://pypi.org/project/ocrmypdf-nuqta/0.1.0/)
+[![PyPI version](https://img.shields.io/pypi/v/ocrmypdf-nuqta.svg)](https://pypi.org/project/ocrmypdf-nuqta/)
+[![Python >=3.11](https://img.shields.io/pypi/pyversions/ocrmypdf-nuqta.svg)](https://pypi.org/project/ocrmypdf-nuqta/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 An **alpha** [OCRmyPDF](https://ocrmypdf.readthedocs.io/) engine plugin for [Nuqta OCR](https://github.com/SalahAlHaismawi/nuqta-ocr) — Arabic OCR with faithful *tashkeel* (diacritics) and word-level hOCR output.
 
-**PyPI release (`0.1.0`):** https://pypi.org/project/ocrmypdf-nuqta/0.1.0/
+**PyPI:** https://pypi.org/project/ocrmypdf-nuqta/
 
 ---
 
@@ -20,13 +20,21 @@ An **alpha** [OCRmyPDF](https://ocrmypdf.readthedocs.io/) engine plugin for [Nuq
 
 ---
 
-## Project Status (`0.1.0` Alpha)
+## What's new in 0.1.1
 
-`0.1.0` is an **alpha** release published on [PyPI](https://pypi.org/project/ocrmypdf-nuqta/0.1.0/). It runs end-to-end with the real Nuqta weights to produce searchable PDFs, though output formatting and heuristics may still evolve across releases and scope is currently limited to single-column Arabic pages.
+- Fixed a crash (ValueError) in word-level alignment on dense/long lines; such lines now fall back to proportional word boxes.
+- Selecting Nuqta via `--ocr-engine nuqta`, `--nuqta` or `--nuqta-*` no longer requires the `tesseract` binary and no longer applies Tesseract image downsampling.
+- Fixed duplicate model loads when mixing `backend='auto'` with an explicit backend.
+
+---
+
+## Project Status (Alpha)
+
+This is an **alpha** release published on [PyPI](https://pypi.org/project/ocrmypdf-nuqta/). It runs end-to-end with the real Nuqta weights to produce searchable PDFs, though output formatting and heuristics may still evolve across releases and scope is currently limited to single-column Arabic pages.
 
 | Aspect | Status |
 | --- | --- |
-| Release | `0.1.0` (Alpha) on [PyPI](https://pypi.org/project/ocrmypdf-nuqta/0.1.0/) |
+| Release | Alpha on [PyPI](https://pypi.org/project/ocrmypdf-nuqta/) |
 | OCRmyPDF compatibility | `ocrmypdf>=17.13,<18` (`fpdf2` renderer; `--pdf-renderer sandwich` unsupported) |
 | Nuqta dependency | `nuqta-ocr>=0.3.0` |
 | Python support | `>=3.11` (CI tested on Linux, Python 3.11 & 3.12) |
@@ -34,11 +42,11 @@ An **alpha** [OCRmyPDF](https://ocrmypdf.readthedocs.io/) engine plugin for [Nuq
 | Concurrency | Forces `--jobs 1` when Nuqta is selected (one model per process) |
 | Scope | Single-column Arabic pages |
 | Test suite | Passing (1 `xfail` for Arabic-Indic digit order on OCRmyPDF `>=17.14`); uses fake Nuqta |
-| Real-model verification | `nuqta-0.8b` on Google Colab T4 with OCRmyPDF `17.14.2` |
+| Real-model verification | `0.1.1` (from TestPyPI) with `nuqta-0.8b` on Google Colab T4 (3 book pages, `tesseract` uninstalled; `0.1.0` verified earlier) |
 
 ### Verified
 
-- End-to-end execution with real `nuqta-0.8b` weights on a Colab T4 GPU (`OCRmyPDF 17.14.2`) via `ocrmypdf --ocr-engine nuqta -l ara --nuqta-device cuda in.pdf out.pdf`, producing a searchable PDF.
+- End-to-end execution of `0.1.1` (installed from TestPyPI) with real `nuqta-0.8b` weights on a Colab T4 GPU (3 book pages, `tesseract` uninstalled) via `ocrmypdf --nuqta -l ara --nuqta-device cuda --force-ocr`, exiting with code `0` and producing a searchable PDF whose `pdftotext` output matched the printed page for normal vocalized lines (`0.1.0` was verified earlier).
 - Copying normally vocalized Arabic lines from the generated PDF matches the printed page in word order, spacing, and *tashkeel*.
 - Tesseract remains the default OCR engine unless Nuqta is explicitly requested via `--ocr-engine nuqta`, `--nuqta`, or any `--nuqta-*` flag (and explicit `--ocr-engine tesseract` / `none` overrides `--nuqta-*`).
 - Automatic plugin discovery via OCRmyPDF's `ocrmypdf` entry point in a clean environment.
@@ -56,7 +64,7 @@ An **alpha** [OCRmyPDF](https://ocrmypdf.readthedocs.io/) engine plugin for [Nuq
 
 - **Python:** `>=3.11`
 - **System packages:**
-  - `tesseract-ocr` (`tesseract` binary on `PATH`) — required by OCRmyPDF's built-in `tesseract_ocr.check_options` hook at startup even when `--ocr-engine nuqta` is selected (Tesseract is not used for recognition).
+  - `tesseract-ocr` (`tesseract` binary on `PATH`) — not needed when Nuqta is selected via `--ocr-engine nuqta`, `--nuqta`, or `--nuqta-*` (verified both with a fake Nuqta engine and `PATH` cleared, and with a real `nuqta-0.8b` run of `0.1.1` on Colab T4 with `tesseract` uninstalled). The default path (no Nuqta flag) still uses Tesseract and requires it. Other OCRmyPDF stages or plugins that might invoke `tesseract` are untested.
   - `poppler-utils` (`pdftotext`) — optional, recommended if verifying extracted PDF text layers or running the test/check scripts.
 - **Hardware:** An NVIDIA GPU with CUDA is strongly recommended (`--nuqta-device cuda`). CPU inference is functional but orders of magnitude slower.
 - **First run:** Downloads the selected Nuqta model weights from Hugging Face (`nuqta-0.8b` by default).
@@ -65,7 +73,7 @@ An **alpha** [OCRmyPDF](https://ocrmypdf.readthedocs.io/) engine plugin for [Nuq
 
 ## Installation
 
-Install from [PyPI (`ocrmypdf-nuqta 0.1.0`)](https://pypi.org/project/ocrmypdf-nuqta/0.1.0/) with the `[layout]` extra (recommended for PDF OCR, as `nuqta.read_lines` requires NumPy and OpenCV for line segmentation):
+Install from [PyPI](https://pypi.org/project/ocrmypdf-nuqta/) with the `[layout]` extra (recommended for PDF OCR, as `nuqta.read_lines` requires NumPy and OpenCV for line segmentation):
 
 ```bash
 pip install "ocrmypdf-nuqta[layout]"
@@ -169,13 +177,13 @@ For multi-page VRAM sampling and per-page auditing, see [`scripts/gpu_e2e.py`](s
 - **Arabic-Indic digits and mixed lines:** Arabic-Indic digit runs and mixed Arabic/digit/Latin lines may be extracted in a different order depending on OCRmyPDF's `fpdf2` text renderer and the PDF reader/extractor used.
 - **Diacritic-sensitive search:** By default (`--nuqta-text-layer as-written`), the PDF text layer preserves *tashkeel*; unvocalized search queries typically do not match vocalized text in PDF viewers. Use `--nuqta-text-layer bare` if unvocalized search recall is prioritized over faithful vocalized copy/paste.
 - **Renderer support:** `--pdf-renderer sandwich` is not supported and raises `NotImplementedError`; use the default `fpdf2` hOCR renderer.
-- **Tesseract binary requirement:** OCRmyPDF requires `tesseract` on `PATH` even when `--ocr-engine nuqta` is used.
+- **Arabic font warning:** If no installed font provides Arabic glyphs, OCRmyPDF warns and writes an invisible text layer that remains searchable and copyable but appears blank when highlighted; installing the `NotoSansArabic` font family fixes rendering.
 
 ---
 
 ## Development & Testing
 
-Install the package with layout and test dependencies (requires `tesseract-ocr` and `poppler-utils` on the system):
+Install the package with layout and test dependencies (`poppler-utils` is used by the `pdftotext` extraction tests; `tesseract-ocr` is not required for the test suite when running Nuqta):
 
 ```bash
 pip install -e ".[layout,dev]"
