@@ -146,6 +146,68 @@ def test_check_options_forces_one_worker_and_validates_device(monkeypatch):
         plugin.check_options(options(nuqta=plugin.NuqtaOptions(enabled=True, backend='vllm')))
 
 
+def test_nuqta_flag_sets_ocr_engine_and_skips_tesseract_hooks(monkeypatch):
+    from ocrmypdf.builtin_plugins import tesseract_ocr
+
+    monkeypatch.setenv('PATH', '')
+    large_image = Image.new('RGB', (200, 200), 'white')
+    large_image.info['dpi'] = (200, 200)
+    downsample_args = ['--tesseract-downsample-above', '100']
+
+    # Convenience --nuqta and --nuqta-* flags must switch ocr_engine from 'auto' to 'nuqta'
+    for argv in (
+        ['--nuqta', *downsample_args, 'in.pdf', 'out.pdf'],
+        ['--nuqta-model', '4B', *downsample_args, 'in.pdf', 'out.pdf'],
+    ):
+        opts, pm = get_options_and_plugins(argv)
+        assert opts.ocr_engine == 'auto'
+        pm.check_options(options=opts)
+        assert opts.ocr_engine == 'nuqta'
+        filtered = tesseract_ocr.filter_ocr_image(SimpleNamespace(options=opts), large_image)
+        assert filtered.size == (200, 200)
+
+    # Explicit --ocr-engine nuqta behaves the same way
+    opts_explicit, pm_explicit = get_options_and_plugins(
+        ['--ocr-engine', 'nuqta', *downsample_args, 'in.pdf', 'out.pdf']
+    )
+    pm_explicit.check_options(options=opts_explicit)
+    assert opts_explicit.ocr_engine == 'nuqta'
+    assert tesseract_ocr.filter_ocr_image(SimpleNamespace(options=opts_explicit), large_image).size == (200, 200)
+
+    # Default Tesseract path keeps ocr_engine='auto', requires tesseract on PATH, and downsamples
+    opts_default, pm_default = get_options_and_plugins([*downsample_args, 'in.pdf', 'out.pdf'])
+    assert opts_default.ocr_engine == 'auto'
+    with pytest.raises(MissingDependencyError, match='tesseract'):
+        pm_default.check_options(options=opts_default)
+    downsampled = tesseract_ocr.filter_ocr_image(SimpleNamespace(options=opts_default), large_image)
+    assert downsampled.size == (100, 100)
+
+
+def test_nuqta_flag_runs_pipeline_without_tesseract_on_path(tmp_path, monkeypatch):
+    pytest.importorskip('cv2')
+    sample_png = tmp_path / 'page.png'
+    text_image(line_ys=(120, 240), size=(600, 400)).save(sample_png, dpi=(200, 200))
+    sample_pdf = tmp_path / 'in.pdf'
+    sample_pdf.write_bytes(img2pdf.convert(str(sample_png)))
+    out_pdf = tmp_path / 'out.pdf'
+
+    monkeypatch.setenv('PATH', '')
+    monkeypatch.setattr(plugin, '_load_ocr', lambda opts: FakeNuqta(['سَطْرٌ أَوَّلٌ', 'سَطْرٌ ثَانٍ']))
+
+    exit_code = ocrmypdf.ocr(
+        sample_pdf,
+        out_pdf,
+        nuqta_enabled=True,
+        language=['ara'],
+        output_type='pdf',
+        optimize=0,
+        progress_bar=False,
+        jobs=1,
+    )
+    assert exit_code == ocrmypdf.ExitCode.ok
+    assert out_pdf.exists()
+
+
 def test_engine_metadata_and_languages():
     opts = options(nuqta=plugin.NuqtaOptions(model='4B'))
     engine = plugin.NuqtaOcrEngine()

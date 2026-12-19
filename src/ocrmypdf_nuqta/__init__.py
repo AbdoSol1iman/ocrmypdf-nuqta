@@ -196,6 +196,9 @@ def check_options(options) -> None:
     if not _is_nuqta_selected(options):
         return  # Tesseract or none stays active; do not alter jobs or require CUDA/vLLM
 
+    if getattr(options, 'ocr_engine', 'auto') in (None, 'auto'):
+        options.ocr_engine = 'nuqta'
+
     ns = _ns(options)
 
     if ns.device == 'cuda':
