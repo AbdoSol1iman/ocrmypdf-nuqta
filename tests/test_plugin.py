@@ -133,9 +133,11 @@ def test_check_options_forces_one_worker_and_validates_device(monkeypatch):
     plugin.check_options(tess)
     assert tess.jobs == 4
 
-    import torch
+    monkeypatch.setitem(sys.modules, 'torch', None)
+    with pytest.raises(MissingDependencyError, match='PyTorch'):
+        plugin.check_options(options(nuqta=plugin.NuqtaOptions(enabled=True, device='cuda')))
 
-    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setitem(sys.modules, 'torch', _FakeTorch(_FakeCuda(available=False)))
     with pytest.raises(MissingDependencyError, match='CUDA'):
         plugin.check_options(options(nuqta=plugin.NuqtaOptions(enabled=True, device='cuda')))
 
