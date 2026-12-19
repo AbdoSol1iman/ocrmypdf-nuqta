@@ -1,6 +1,6 @@
 [project]
 name = "ocrmypdf-nuqta"
-version = "0.1.0"
+version = "0.1.1"
 description = "OCRmyPDF engine plugin: Nuqta Arabic OCR with faithful tashkeel and word-level hOCR"
 readme = "README.md"
 license = "Apache-2.0"

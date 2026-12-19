@@ -220,6 +220,15 @@ def test_engine_metadata_and_languages():
     assert engine.get_deskew(Path('dummy.png'), opts) == 0.0
 
 
+def test_version_matches_pyproject():
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[1] / 'pyproject.toml'
+    with pyproject.open('rb') as fp:
+        data = tomllib.load(fp)
+    assert plugin.__version__ == data['project']['version']
+
+
 def test_generate_hocr_writes_word_level_boxes(tmp_path, monkeypatch):
     pytest.importorskip('cv2')
     image_path = tmp_path / 'page.png'

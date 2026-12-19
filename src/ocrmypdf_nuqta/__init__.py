@@ -32,7 +32,7 @@ from .words import build_hocr
 
 log = logging.getLogger(__name__)
 
-__version__ = '0.1.0'
+__version__ = '0.1.1'
 DEFAULT_MODEL = 'nuqta-0.8b'
 
 MODEL_ALIASES: dict[str, str] = {
