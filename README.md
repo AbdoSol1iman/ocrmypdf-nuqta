@@ -56,7 +56,7 @@ An **alpha** [OCRmyPDF](https://ocrmypdf.readthedocs.io/) engine plugin for [Nuq
 
 - **Python:** `>=3.11`
 - **System packages:**
-  - `tesseract-ocr` (`tesseract` binary on `PATH`) — required by OCRmyPDF's built-in `tesseract_ocr.check_options` hook at startup even when `--ocr-engine nuqta` is selected (Tesseract is not used for recognition).
+  - `tesseract-ocr` (`tesseract` binary on `PATH`) — not needed when Nuqta is selected via `--ocr-engine nuqta`, `--nuqta`, or `--nuqta-*` (verified against `tesseract_ocr.check_options` and a basic `ocrmypdf.ocr` run with `PATH` cleared). The default path (no Nuqta flag) still uses Tesseract and requires it. Other OCRmyPDF stages or plugins that might invoke `tesseract` are untested.
   - `poppler-utils` (`pdftotext`) — optional, recommended if verifying extracted PDF text layers or running the test/check scripts.
 - **Hardware:** An NVIDIA GPU with CUDA is strongly recommended (`--nuqta-device cuda`). CPU inference is functional but orders of magnitude slower.
 - **First run:** Downloads the selected Nuqta model weights from Hugging Face (`nuqta-0.8b` by default).
@@ -169,13 +169,12 @@ For multi-page VRAM sampling and per-page auditing, see [`scripts/gpu_e2e.py`](s
 - **Arabic-Indic digits and mixed lines:** Arabic-Indic digit runs and mixed Arabic/digit/Latin lines may be extracted in a different order depending on OCRmyPDF's `fpdf2` text renderer and the PDF reader/extractor used.
 - **Diacritic-sensitive search:** By default (`--nuqta-text-layer as-written`), the PDF text layer preserves *tashkeel*; unvocalized search queries typically do not match vocalized text in PDF viewers. Use `--nuqta-text-layer bare` if unvocalized search recall is prioritized over faithful vocalized copy/paste.
 - **Renderer support:** `--pdf-renderer sandwich` is not supported and raises `NotImplementedError`; use the default `fpdf2` hOCR renderer.
-- **Tesseract binary requirement:** OCRmyPDF requires `tesseract` on `PATH` even when `--ocr-engine nuqta` is used.
 
 ---
 
 ## Development & Testing
 
-Install the package with layout and test dependencies (requires `tesseract-ocr` and `poppler-utils` on the system):
+Install the package with layout and test dependencies (`poppler-utils` is used by the `pdftotext` extraction tests; `tesseract-ocr` is not required for the test suite when running Nuqta):
 
 ```bash
 pip install -e ".[layout,dev]"
