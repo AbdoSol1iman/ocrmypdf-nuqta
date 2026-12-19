@@ -42,11 +42,11 @@ This is an **alpha** release published on [PyPI](https://pypi.org/project/ocrmyp
 | Concurrency | Forces `--jobs 1` when Nuqta is selected (one model per process) |
 | Scope | Single-column Arabic pages |
 | Test suite | Passing (1 `xfail` for Arabic-Indic digit order on OCRmyPDF `>=17.14`); uses fake Nuqta |
-| Real-model verification | `nuqta-0.8b` on Google Colab T4 with `0.1.0` and OCRmyPDF `17.14.2` (`0.1.1` not yet re-run) |
+| Real-model verification | `0.1.1` (from TestPyPI) with `nuqta-0.8b` on Google Colab T4 (3 book pages, `tesseract` uninstalled; `0.1.0` verified earlier) |
 
 ### Verified
 
-- End-to-end execution with real `nuqta-0.8b` weights on a Colab T4 GPU with an earlier release (`0.1.0`, OCRmyPDF `17.14.2`) via `ocrmypdf --ocr-engine nuqta -l ara --nuqta-device cuda in.pdf out.pdf`, producing a searchable PDF. `0.1.1` has not yet been re-run with the real model.
+- End-to-end execution of `0.1.1` (installed from TestPyPI) with real `nuqta-0.8b` weights on a Colab T4 GPU (3 book pages, `tesseract` uninstalled) via `ocrmypdf --nuqta -l ara --nuqta-device cuda --force-ocr`, exiting with code `0` and producing a searchable PDF whose `pdftotext` output matched the printed page for normal vocalized lines (`0.1.0` was verified earlier).
 - Copying normally vocalized Arabic lines from the generated PDF matches the printed page in word order, spacing, and *tashkeel*.
 - Tesseract remains the default OCR engine unless Nuqta is explicitly requested via `--ocr-engine nuqta`, `--nuqta`, or any `--nuqta-*` flag (and explicit `--ocr-engine tesseract` / `none` overrides `--nuqta-*`).
 - Automatic plugin discovery via OCRmyPDF's `ocrmypdf` entry point in a clean environment.
@@ -64,7 +64,7 @@ This is an **alpha** release published on [PyPI](https://pypi.org/project/ocrmyp
 
 - **Python:** `>=3.11`
 - **System packages:**
-  - `tesseract-ocr` (`tesseract` binary on `PATH`) — not needed when Nuqta is selected via `--ocr-engine nuqta`, `--nuqta`, or `--nuqta-*` (verified against `tesseract_ocr.check_options` and a basic `ocrmypdf.ocr` run with `PATH` cleared, using a fake Nuqta engine). The default path (no Nuqta flag) still uses Tesseract and requires it. Other OCRmyPDF stages or plugins that might invoke `tesseract` are untested.
+  - `tesseract-ocr` (`tesseract` binary on `PATH`) — not needed when Nuqta is selected via `--ocr-engine nuqta`, `--nuqta`, or `--nuqta-*` (verified both with a fake Nuqta engine and `PATH` cleared, and with a real `nuqta-0.8b` run of `0.1.1` on Colab T4 with `tesseract` uninstalled). The default path (no Nuqta flag) still uses Tesseract and requires it. Other OCRmyPDF stages or plugins that might invoke `tesseract` are untested.
   - `poppler-utils` (`pdftotext`) — optional, recommended if verifying extracted PDF text layers or running the test/check scripts.
 - **Hardware:** An NVIDIA GPU with CUDA is strongly recommended (`--nuqta-device cuda`). CPU inference is functional but orders of magnitude slower.
 - **First run:** Downloads the selected Nuqta model weights from Hugging Face (`nuqta-0.8b` by default).
@@ -177,6 +177,7 @@ For multi-page VRAM sampling and per-page auditing, see [`scripts/gpu_e2e.py`](s
 - **Arabic-Indic digits and mixed lines:** Arabic-Indic digit runs and mixed Arabic/digit/Latin lines may be extracted in a different order depending on OCRmyPDF's `fpdf2` text renderer and the PDF reader/extractor used.
 - **Diacritic-sensitive search:** By default (`--nuqta-text-layer as-written`), the PDF text layer preserves *tashkeel*; unvocalized search queries typically do not match vocalized text in PDF viewers. Use `--nuqta-text-layer bare` if unvocalized search recall is prioritized over faithful vocalized copy/paste.
 - **Renderer support:** `--pdf-renderer sandwich` is not supported and raises `NotImplementedError`; use the default `fpdf2` hOCR renderer.
+- **Arabic font warning:** If no installed font provides Arabic glyphs, OCRmyPDF warns and writes an invisible text layer that remains searchable and copyable but appears blank when highlighted; installing the `NotoSansArabic` font family fixes rendering.
 
 ---
 
