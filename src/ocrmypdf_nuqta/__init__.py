@@ -257,18 +257,21 @@ def _resolve_dtype(dtype: str, device: str) -> str:
     return 'float32'
 
 
+def _resolve_backend(backend: str, device: str) -> str:
+    if backend != 'auto':
+        return backend
+    if device == 'cpu':
+        return 'transformers'
+    return 'vllm' if importlib.util.find_spec('vllm') is not None else 'transformers'
+
+
 def _load_ocr(options):
     """Import Nuqta and load the model.  Kept separate so tests can fake it."""
     from nuqta import OCR
 
     ns = _ns(options)
     device = _resolve_device(ns.device)
-    backend = ns.backend
-    if backend == 'auto':
-        if device == 'cpu':
-            backend = 'transformers'
-        else:
-            backend = 'vllm' if importlib.util.find_spec('vllm') is not None else 'transformers'
+    backend = _resolve_backend(ns.backend, device)
     dtype = _resolve_dtype(ns.dtype, device)
     if device == 'cpu':
         global _CPU_WARNED
@@ -287,8 +290,9 @@ def _load_ocr(options):
 def _get_model(options):
     ns = _ns(options)
     device = _resolve_device(ns.device)
+    backend = _resolve_backend(ns.backend, device)
     dtype = _resolve_dtype(ns.dtype, device)
-    key = (ns.model, ns.backend, device, dtype)
+    key = (ns.model, backend, device, dtype)
     with _MODEL_LOCK:
         model = _MODELS.get(key)
         if model is None:

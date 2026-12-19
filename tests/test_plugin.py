@@ -280,6 +280,34 @@ def test_generate_hocr_reuses_one_model(tmp_path, monkeypatch):
     assert len(fake.calls) == 2
 
 
+def test_get_model_reuses_cached_model_across_auto_and_resolved_backend(monkeypatch):
+    loads = []
+    fake = FakeNuqta()
+
+    def load(opts):
+        loads.append(opts)
+        return fake
+
+    monkeypatch.setattr(plugin, '_load_ocr', load)
+
+    # CPU: 'auto' resolves to 'transformers'
+    monkeypatch.setitem(sys.modules, 'torch', _FakeTorch(_FakeCuda(available=False)))
+    m_auto_cpu = plugin._get_model(options(nuqta=plugin.NuqtaOptions(device='cpu', backend='auto')))
+    m_tf_cpu = plugin._get_model(options(nuqta=plugin.NuqtaOptions(device='cpu', backend='transformers')))
+    assert m_auto_cpu is m_tf_cpu
+    assert len(loads) == 1
+
+    # CUDA with vllm installed: 'auto' resolves to 'vllm'
+    plugin._MODELS.clear()
+    loads.clear()
+    monkeypatch.setitem(sys.modules, 'torch', _FakeTorch(_FakeCuda(available=True, bf16=True)))
+    monkeypatch.setattr(plugin.importlib.util, 'find_spec', lambda name: object() if name == 'vllm' else None)
+    m_auto_gpu = plugin._get_model(options(nuqta=plugin.NuqtaOptions(device='cuda', backend='auto')))
+    m_vllm_gpu = plugin._get_model(options(nuqta=plugin.NuqtaOptions(device='cuda', backend='vllm')))
+    assert m_auto_gpu is m_vllm_gpu
+    assert len(loads) == 1
+
+
 def test_generate_hocr_missing_layout_deps_error(tmp_path, monkeypatch):
     image_path = tmp_path / 'page.png'
     text_image().save(image_path, dpi=(200, 200))
