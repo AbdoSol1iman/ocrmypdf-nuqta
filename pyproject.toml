@@ -19,11 +19,12 @@ dependencies = [
   "ocrmypdf>=17.13,<18",
   "nuqta-ocr>=0.3.0",
   "pydantic>=2",
+  "Pillow",
 ]
 
 [project.optional-dependencies]
 layout = ["numpy>=1.24", "opencv-python-headless>=4.8"]
-dev = ["pytest>=8", "lxml>=5"]
+dev = ["pytest>=8", "lxml>=5", "img2pdf"]
 
 [project.entry-points."ocrmypdf"]
 nuqta = "ocrmypdf_nuqta"
@@ -37,3 +38,12 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ocrmypdf_nuqta"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "src/ocrmypdf_nuqta",
+  "tests",
+  "README.md",
+  "LICENSE",
+  "pyproject.toml",
+]
