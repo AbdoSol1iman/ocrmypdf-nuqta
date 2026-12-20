@@ -139,6 +139,46 @@ Each page records the engine that produced it:
 
   `reasons` lists each firing reason with its count (or `none`).
 
+## Comparison: Warqa vs Nuqta vs Tesseract
+
+Comparison of the two engines bundled/supported by this plugin alongside
+OCRmyPDF's default **Tesseract** engine. Measured values come from
+[MEASUREMENTS.md](MEASUREMENTS.md) and
+[bench/results/profile-20261219-110826.md](bench/results/profile-20261219-110826.md)
+(AMD Ryzen 5 2400G, 15 GB RAM, no GPU).
+
+| Metric / Feature | Warqa (`--nuqta-mode fast`) | Nuqta (`--nuqta-mode accurate`) | Tesseract (OCRmyPDF default) |
+| --- | --- | --- | --- |
+| Role in this plugin | Fast first pass in `auto` mode | Accurate whole-page fallback in `auto` mode | Default when no Nuqta flag is passed |
+| Runtime & hardware | CPU via ONNX Runtime; no PyTorch or GPU needed | GPU recommended (`transformers` / `vllm`); CPU fallback via `llama.cpp` | Native CPU binary (`tesseract-ocr`); no Python ML stack or GPU |
+| Model size / download | ~228 MB ONNX, auto-downloaded on first use | CPU GGUF + mmproj ~765 MB (`ocrmypdf-nuqta download-model`); GPU weights via Hugging Face | System `ara` traineddata package |
+| Speed (CPU benchmark) | **4.5–8.3 s/page** | **534–920 s/page** (`llama-mtmd-cli`, `Q4_K_M`) | Not benchmarked in this repo\* |
+| Word F1 — business quote | **0.898** | **0.930** | Not benchmarked in this repo\* |
+| Word F1 — table | **0.802** | **0.983** | Not benchmarked in this repo\* |
+| Dense timetable | Returned no text | Recovered text | Not benchmarked in this repo\* |
+| Diacritics (*tashkeel*) | Preserved (1.98%–29.11% share on book pages 19–28) | Trained for faithful *tashkeel* (`as-written` default, `bare` optional) | Not benchmarked in this repo\* |
+| Layout / columns | Built-in layout detection (reports `table` / `picture` regions) | Single-column horizontal projection profile | General page layout segmentation (supports multi-column) |
+| Word boxes | Proportional splits of line boxes | Proportional splits of line boxes | Native pixel-detected word boxes |
+| OCRmyPDF PDF renderer | `fpdf2` hOCR only (`sandwich` unsupported) | `fpdf2` hOCR only (`sandwich` unsupported) | `fpdf2` and `sandwich` |
+
+\* `tesseract` was not installed on the profiling host (`shutil.which("tesseract")` returned nothing), so no Tesseract speed, F1, or diacritic numbers were recorded here. To add local Tesseract baselines on your own machine, install `tesseract-ocr` (with `ara` traineddata) and run `bench/profile_run.py`, which automatically attaches per-page Tesseract comparisons when `tesseract` is on `PATH`.
+
+### Which engine should you pick?
+
+- **`--ocr-engine nuqta --nuqta-mode auto` (recommended for Arabic):** runs
+  Warqa first for speed and escalates the whole page to Nuqta whenever a table,
+  low text volume, empty inked page, line-count shortfall, or Warqa error is
+  detected.
+- **`--nuqta-mode fast`:** Warqa only — fastest on clean single-column Arabic
+  prose without tables, and requires no PyTorch/GPU. Unsafe for tables and
+  dense layouts because it never escalates.
+- **`--nuqta-mode accurate`:** Nuqta only — best choice for tables or when
+  faithful *tashkeel* matters most; strongly recommended on a CUDA GPU
+  (`--nuqta-device cuda`).
+- **Tesseract (default):** stays active whenever Nuqta is not requested — use
+  it when you want OCRmyPDF's default multi-column/sandwich pipeline, non-Arabic
+  languages, or zero Python ML dependencies.
+
 ## Measurements: why tables need escalation
 
 Recorded benchmark results on the Arabic documents (see
