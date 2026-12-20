@@ -33,8 +33,8 @@ if ! command -v tesseract >/dev/null 2>&1 || ! command -v pdftotext >/dev/null 2
   run_apt install -y -qq tesseract-ocr poppler-utils
 fi
 
-echo "[2/5] Installing ocrmypdf-nuqta[layout] and pymupdf..."
-python3 -m pip install -q -e "${REPO_DIR}[layout]" pymupdf
+echo "[2/5] Installing ocrmypdf-nuqta[layout,torch] and pymupdf..."
+python3 -m pip install -q -e "${REPO_DIR}[layout,torch]" pymupdf
 
 echo "[3/5] Environment check:"
 if command -v nvidia-smi >/dev/null 2>&1; then

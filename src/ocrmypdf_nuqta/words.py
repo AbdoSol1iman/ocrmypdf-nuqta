@@ -187,8 +187,16 @@ def build_hocr(
     title: str = 'Nuqta OCR',
     lang: str = 'ara',
     dpi: int | None = None,
+    ocr_system: str = 'nuqta',
+    default_engine: str | None = 'nuqta',
 ) -> str:
-    """Render a line-level Nuqta result as word-level hOCR for OCRmyPDF."""
+    """Render a line-level Nuqta result as word-level hOCR for OCRmyPDF.
+
+    A line may carry an ``ocr_engine`` attribute (for example ``waraqa`` or
+    ``nuqta``).  It is written as an ``ocr-engine`` attribute on ``ocr_line``
+    so every line records which engine produced it.  Lines without the
+    attribute fall back to *default_engine*.
+    """
     out: list[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<!DOCTYPE html>',
@@ -198,7 +206,7 @@ def build_hocr(
         ),
         '<head>',
         '<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />',
-        '<meta name="ocr-system" content="nuqta" />',
+        f'<meta name="ocr-system" content="{escape_attr(ocr_system)}" />',
         '<meta name="ocr-capabilities" content="ocr_page ocr_line ocrx_word" />',
         f'<title>{html.escape(title)}</title>',
         '</head>',
@@ -225,10 +233,15 @@ def build_hocr(
             if not words:
                 continue
             line_id = f'line_{page_number + 1}_{line_number}'
+            engine = getattr(line, 'ocr_engine', None) or default_engine
+            engine_attr = (
+                f' ocr-engine="{escape_attr(str(engine))}"' if engine else ''
+            )
             out.append(f'<p class="ocr_par" lang="{escape_attr(lang)}" dir="rtl">')
             out.append(
                 f'<span class="ocr_line" id="{line_id}" '
-                f'title="{_format_bbox(line.bbox)}" lang="{escape_attr(lang)}" dir="rtl">'
+                f'title="{_format_bbox(line.bbox)}" lang="{escape_attr(lang)}" dir="rtl"'
+                f'{engine_attr}>'
             )
             for word_number, (word_text, word_box) in enumerate(words, 1):
                 word_id = f'word_{page_number + 1}_{line_number}_{word_number}'
@@ -247,6 +260,18 @@ def build_hocr(
 
 def escape_attr(value: str) -> str:
     return html.escape(value, quote=True)
+
+
+def set_ocr_system(document: str, value: str) -> str:
+    """Replace the hOCR ``ocr-system`` meta content with ``value``."""
+    import re
+
+    return re.sub(
+        r'(<meta name="ocr-system" content=")[^"]*(" />)',
+        lambda match: match.group(1) + escape_attr(value) + match.group(2),
+        document,
+        count=1,
+    )
 
 
 # --- Ink-projection / DP word alignment (optional OpenCV/NumPy) ---

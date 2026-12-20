@@ -18,7 +18,9 @@ from __future__ import annotations
 import importlib.metadata
 import importlib.util
 import logging
+import sys
 import threading
+import time
 from argparse import ArgumentParser
 from pathlib import Path
 from typing import Literal
@@ -28,7 +30,13 @@ from ocrmypdf.exceptions import MissingDependencyError
 from ocrmypdf.pluginspec import OcrEngine, OrientationConfidence
 from pydantic import BaseModel, Field, field_validator
 
-from .words import build_hocr
+from . import backend_llamacpp, backend_waraqa, routing
+from ._profiling import (
+    install_ocrmypdf_hooks as _install_profile_hooks,
+    now as _profile_now,
+    record as _profile_record,
+)
+from .words import build_hocr, set_ocr_system
 
 log = logging.getLogger(__name__)
 
@@ -42,9 +50,17 @@ MODEL_ALIASES: dict[str, str] = {
     'nuqta-4b': 'nuqta-4b',
 }
 
-_MODELS: dict[tuple[str, str, str, str], object] = {}
+_MODELS: dict[tuple, object] = {}
 _MODEL_LOCK = threading.Lock()
+_WARAQA_BACKENDS: dict[tuple, object] = {}
+_WARAQA_LOCK = threading.Lock()
+_PAGE_ENGINES: dict[str, str] = {}
+_RUN_STATS = routing.RunStats()
 _CPU_WARNED = False
+
+
+class EmptyPageError(RuntimeError):
+    """Raised instead of silently emitting a page that has ink but no text."""
 
 
 class NuqtaOptions(BaseModel):
@@ -58,12 +74,32 @@ class NuqtaOptions(BaseModel):
         default=DEFAULT_MODEL,
         description='Nuqta model name (0.8B / 4B / nuqta-0.8b / nuqta-4b), hub id or local path',
     )
-    backend: Literal['auto', 'transformers', 'vllm'] = Field(default='auto')
+    backend: Literal['auto', 'llamacpp', 'transformers', 'vllm'] = Field(
+        default='auto',
+        description='Inference backend; auto picks llama.cpp on CPU and transformers on CUDA',
+    )
     device: Literal['auto', 'cpu', 'cuda'] = Field(default='auto')
     dtype: Literal['auto', 'bfloat16', 'float16', 'float32'] = Field(default='auto')
+    llamacpp_model: str | None = Field(
+        default=None,
+        description='Explicit GGUF model path for the llama.cpp backend',
+    )
+    llamacpp_mmproj: str | None = Field(
+        default=None,
+        description='Explicit mmproj path for the llama.cpp backend',
+    )
+    image_max_tokens: int = Field(default=4096, ge=64, le=32768)
+    threads: int | None = Field(default=None, ge=1, le=256)
     max_new_tokens: int = Field(default=1024, ge=64, le=8192)
     text_layer: Literal['as-written', 'bare'] | None = Field(default=None)
     line_hocr: bool = Field(default=False)
+    mode: Literal['auto', 'fast', 'accurate'] = Field(
+        default='auto',
+        description=(
+            'auto: Warqa first and whole-page Nuqta escalation when a routing '
+            'rule fires; fast: Warqa only; accurate: Nuqta only'
+        ),
+    )
 
     @field_validator('model')
     @classmethod
@@ -73,14 +109,43 @@ class NuqtaOptions(BaseModel):
             raise ValueError('model must not be empty')
         return MODEL_ALIASES.get(stripped.lower(), stripped)
 
+    @field_validator('mode', mode='before')
+    @classmethod
+    def _normalize_mode(cls, value):
+        # OCRmyPDF's global OcrOptions has a ``mode`` field (ProcessingMode)
+        # that its plugin namespace builder can pass when no --nuqta-mode was
+        # given (e.g. the Python API path).  Keep Nuqta's own mode default in
+        # that case while still rejecting genuinely invalid explicit values.
+        if type(value).__name__ == 'ProcessingMode':
+            return 'auto'
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ('auto', 'fast', 'accurate'):
+                return normalized
+            if normalized in (
+                'default',
+                'force',
+                'force-ocr-no-links',
+                'skip',
+                'redo',
+                'strip',
+            ):
+                return 'auto'
+        return value
+
 
 _NUQTA_VALUE_ATTRS = (
     'nuqta_model',
     'nuqta_backend',
     'nuqta_device',
     'nuqta_dtype',
+    'nuqta_llamacpp_model',
+    'nuqta_llamacpp_mmproj',
+    'nuqta_image_max_tokens',
+    'nuqta_threads',
     'nuqta_max_new_tokens',
     'nuqta_text_layer',
+    'nuqta_mode',
 )
 _NUQTA_BOOL_ATTRS = ('nuqta_enabled', 'nuqta_line_hocr')
 
@@ -150,15 +215,18 @@ def add_options(parser: ArgumentParser) -> None:
         '--nuqta-backend',
         dest='nuqta_backend',
         default=None,
-        choices=['auto', 'transformers', 'vllm'],
-        help='Nuqta inference backend (default: auto)',
+        choices=['auto', 'llamacpp', 'transformers', 'vllm'],
+        help=(
+            'Nuqta inference backend; auto picks llama.cpp unless a CUDA GPU '
+            'is detected (default: auto)'
+        ),
     )
     group.add_argument(
         '--nuqta-device',
         dest='nuqta_device',
         default=None,
         choices=['auto', 'cpu', 'cuda'],
-        help='Inference device: auto, cpu or cuda (default: auto)',
+        help='Inference device for transformers/vLLM: auto, cpu or cuda (default: auto)',
     )
     group.add_argument(
         '--nuqta-dtype',
@@ -166,6 +234,32 @@ def add_options(parser: ArgumentParser) -> None:
         default=None,
         choices=['auto', 'bfloat16', 'float16', 'float32'],
         help='Model weight dtype; auto picks what the device supports (default: auto)',
+    )
+    group.add_argument(
+        '--nuqta-llamacpp-model',
+        dest='nuqta_llamacpp_model',
+        default=None,
+        help='Explicit GGUF model path for the llama.cpp backend',
+    )
+    group.add_argument(
+        '--nuqta-llamacpp-mmproj',
+        dest='nuqta_llamacpp_mmproj',
+        default=None,
+        help='Explicit mmproj path for the llama.cpp backend',
+    )
+    group.add_argument(
+        '--nuqta-image-max-tokens',
+        dest='nuqta_image_max_tokens',
+        type=int,
+        default=None,
+        help='maximum image tokens per line crop for llama.cpp (default: 4096)',
+    )
+    group.add_argument(
+        '--nuqta-threads',
+        dest='nuqta_threads',
+        type=int,
+        default=None,
+        help='CPU threads for llama.cpp (default: physical core count)',
     )
     group.add_argument(
         '--nuqta-max-new-tokens',
@@ -188,6 +282,65 @@ def add_options(parser: ArgumentParser) -> None:
         default=None,
         help='emit one ocrx_word per line instead of word-level boxes',
     )
+    group.add_argument(
+        '--nuqta-mode',
+        dest='nuqta_mode',
+        default=None,
+        choices=['auto', 'fast', 'accurate'],
+        help=(
+            'auto: Warqa first, whole-page Nuqta escalation when a routing rule '
+            'fires (default); fast: Warqa only; accurate: Nuqta only'
+        ),
+    )
+
+
+def _module_available(name: str) -> bool:
+    """Return True when ``name`` can be imported without importing it.
+
+    ``sys.modules[name] = None`` (used by tests and Python's import system to
+    block a module) is treated as unavailable, matching ``import name``.
+    """
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _cuda_available() -> bool:
+    """Return True when PyTorch is importable and reports a CUDA device."""
+    try:
+        import torch
+    except ImportError:
+        return False
+    try:
+        return bool(torch.cuda.is_available())
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def resolve_backend_name(options) -> str:
+    """Resolve ``auto`` to ``llamacpp`` on CPU or ``transformers`` on CUDA.
+
+    Explicit backends are returned unchanged.  ``auto`` never silently falls
+    back to a different runtime: the choice (and why it was made) is logged.
+    """
+    ns = options if isinstance(options, NuqtaOptions) else _ns(options)
+    backend = ns.backend
+    if backend != 'auto':
+        return backend
+    if ns.device == 'cuda':
+        log.info('Nuqta backend auto: --nuqta-device cuda; using transformers')
+        return 'transformers'
+    if ns.device == 'cpu':
+        log.info('Nuqta backend auto: --nuqta-device cpu; using llama.cpp')
+        return 'llamacpp'
+    if _cuda_available():
+        log.info('Nuqta backend auto: CUDA GPU detected; using transformers')
+        return 'transformers'
+    log.info('Nuqta backend auto: no CUDA GPU detected; using llama.cpp on CPU')
+    return 'llamacpp'
 
 
 @hookimpl
@@ -196,26 +349,61 @@ def check_options(options) -> None:
     if not _is_nuqta_selected(options):
         return  # Tesseract or none stays active; do not alter jobs or require CUDA/vLLM
 
+    _install_profile_hooks()
     ns = _ns(options)
+    mode = ns.mode
+    _reset_run_state()
 
-    if ns.device == 'cuda':
-        try:
+    if mode in ('auto', 'fast'):
+        backend_waraqa.ensure_available()
+
+    # fast never loads Nuqta, so its device/backend options and model files are
+    # irrelevant.  auto (which may escalate) and accurate validate them.
+    if mode in ('auto', 'accurate'):
+        if ns.device == 'cuda':
+            if not _module_available('torch'):
+                raise MissingDependencyError(
+                    '--nuqta-device cuda requested, but PyTorch is not installed; '
+                    'install the [torch] extra with `pip install "ocrmypdf-nuqta[torch]"`'
+                )
             import torch
-        except ImportError as exc:
-            raise MissingDependencyError(
-                '--nuqta-device cuda requested, but PyTorch is not installed'
-            ) from exc
-        if not torch.cuda.is_available():
-            raise MissingDependencyError(
-                '--nuqta-device cuda requested, but CUDA is not available on this machine; '
-                'omit --nuqta-device or pass --nuqta-device cpu'
-            )
 
-    if ns.backend == 'vllm' and importlib.util.find_spec('vllm') is None:
-        raise MissingDependencyError(
-            '--nuqta-backend vllm requested, but vllm is not installed; '
-            'install it with `pip install "nuqta-ocr[vllm]"`'
-        )
+            if not torch.cuda.is_available():
+                raise MissingDependencyError(
+                    '--nuqta-device cuda requested, but CUDA is not available on this machine; '
+                    'omit --nuqta-device or pass --nuqta-device cpu'
+                )
+
+        backend = ns.backend
+        resolved = resolve_backend_name(ns)
+        if backend == 'vllm':
+            if not _module_available('vllm'):
+                raise MissingDependencyError(
+                    '--nuqta-backend vllm requested, but vllm is not installed; '
+                    'install the [vllm] extra with `pip install "ocrmypdf-nuqta[vllm]"`'
+                )
+        elif backend == 'transformers':
+            if not _module_available('torch'):
+                raise MissingDependencyError(
+                    '--nuqta-backend transformers needs PyTorch, which is not installed; '
+                    'install the [torch] extra with `pip install "ocrmypdf-nuqta[torch]"`'
+                )
+        elif backend == 'llamacpp':
+            # Validate the explicit llama.cpp request now (runtime + model files).
+            resolved_paths = backend_llamacpp.resolve_paths(
+                model=ns.model,
+                llamacpp_model=ns.llamacpp_model,
+                llamacpp_mmproj=ns.llamacpp_mmproj,
+            )
+            backend_llamacpp.ensure_models(resolved_paths)
+            backend_llamacpp.ensure_runtime()
+        elif resolved == 'transformers' and not _module_available('torch'):
+            raise MissingDependencyError(
+                '--nuqta-backend auto chose transformers, but PyTorch is not installed; '
+                'install the [torch] extra with `pip install "ocrmypdf-nuqta[torch]"`'
+            )
+        # Auto on CPU resolves to llama.cpp: runtime/model validation is deferred
+        # to `_load_ocr` so configuration parsing does not require the model files.
 
     jobs = getattr(options, 'jobs', None)
     if jobs != 1:
@@ -256,17 +444,23 @@ def _resolve_dtype(dtype: str, device: str) -> str:
 
 def _load_ocr(options):
     """Import Nuqta and load the model.  Kept separate so tests can fake it."""
-    from nuqta import OCR
-
     ns = _ns(options)
+    backend = resolve_backend_name(ns)
+
+    if backend == 'llamacpp':
+        return backend_llamacpp.create_backend(
+            model=ns.model,
+            llamacpp_model=ns.llamacpp_model,
+            llamacpp_mmproj=ns.llamacpp_mmproj,
+            threads=ns.threads,
+            image_max_tokens=ns.image_max_tokens,
+        )
+
     device = _resolve_device(ns.device)
-    backend = ns.backend
-    if backend == 'auto':
-        if device == 'cpu':
-            backend = 'transformers'
-        else:
-            backend = 'vllm' if importlib.util.find_spec('vllm') is not None else 'transformers'
     dtype = _resolve_dtype(ns.dtype, device)
+    kwargs: dict = {'dtype': dtype}
+    if backend != 'vllm':
+        kwargs['device_map'] = 'cuda:0' if device == 'cuda' else 'cpu'
     if device == 'cpu':
         global _CPU_WARNED
         if not _CPU_WARNED:
@@ -275,17 +469,33 @@ def _load_ocr(options):
                 'takes many minutes; use --nuqta-device cuda on a machine with an NVIDIA GPU.'
             )
             _CPU_WARNED = True
-    kwargs: dict = {'dtype': dtype}
-    if backend != 'vllm':
-        kwargs['device_map'] = 'cuda:0' if device == 'cuda' else 'cpu'
-    return OCR(ns.model, backend=backend, **kwargs)
+
+    try:
+        from nuqta import OCR
+
+        return OCR(ns.model, backend=backend, **kwargs)
+    except ImportError as exc:
+        extra = 'torch' if backend == 'transformers' else 'vllm'
+        raise MissingDependencyError(
+            f'Nuqta backend {backend} is missing a dependency; install the '
+            f'[{extra}] extra with `pip install "ocrmypdf-nuqta[{extra}]"`'
+        ) from exc
 
 
 def _get_model(options):
     ns = _ns(options)
     device = _resolve_device(ns.device)
     dtype = _resolve_dtype(ns.dtype, device)
-    key = (ns.model, ns.backend, device, dtype)
+    key = (
+        ns.model,
+        ns.backend,
+        device,
+        dtype,
+        ns.llamacpp_model,
+        ns.llamacpp_mmproj,
+        ns.threads,
+        ns.image_max_tokens,
+    )
     with _MODEL_LOCK:
         model = _MODELS.get(key)
         if model is None:
@@ -301,14 +511,427 @@ def _nuqta_version() -> str:
         return 'unknown'
 
 
+def _metadata_value(value) -> str:
+    return str(value).replace('\r', ' ').replace('\n', ' ').replace(';', ',')
+
+
+def _load_waraqa_backend(options):
+    """Construct the Warqa page backend.  Separate so tests can fake it."""
+    return backend_waraqa.WaraqaBackend()
+
+
+def _get_waraqa_backend(options):
+    with _WARAQA_LOCK:
+        backend = _WARAQA_BACKENDS.get(())
+        if backend is None:
+            backend = _load_waraqa_backend(options)
+            _WARAQA_BACKENDS[()] = backend
+        return backend
+
+
+def _reset_run_state() -> None:
+    """Clear per-run routing provenance and summary counters."""
+    global _RUN_STATS
+    _RUN_STATS = routing.RunStats()
+    _PAGE_ENGINES.clear()
+
+
+def _read_full_nuqta(input_file, options):
+    """Read one page with full Nuqta (accurate mode and auto escalation)."""
+    from nuqta import read_lines
+
+    ocr = _get_model(options)
+    ns = _ns(options)
+    mode = ns.text_layer or 'as-written'
+    try:
+        return read_lines(
+            ocr,
+            [str(input_file)],
+            mode=mode,
+            max_new_tokens=ns.max_new_tokens,
+        )[0]
+    except ImportError as exc:
+        raise MissingDependencyError(
+            'Nuqta line segmentation requires NumPy and OpenCV; '
+            'install them with `pip install "ocrmypdf-nuqta[layout]"`'
+        ) from exc
+
+
+def _open_page_image(input_file):
+    """Return ``(RGB image, dpi)`` for *input_file*."""
+    from PIL import Image
+
+    with Image.open(input_file) as image:
+        dpi_pair = image.info.get('dpi')
+        dpi = round(float(dpi_pair[0])) if dpi_pair else None
+        return image.convert('RGB'), dpi
+
+
+def _write_hocr_and_text(
+    result,
+    input_file,
+    output_hocr,
+    output_text,
+    options,
+    *,
+    use_line_hocr: bool = False,
+    default_engine: str = 'nuqta',
+    page_engine: str | None = None,
+) -> None:
+    from nuqta import to_hocr as line_to_hocr
+    from nuqta import validate_hocr
+
+    ocr_system = _creator_base(options)
+    if page_engine:
+        ocr_system += f'; page-engine={page_engine}'
+    input_path = Path(input_file)
+    dpi = _image_dpi(input_path)
+    if use_line_hocr:
+        document = line_to_hocr(
+            result, lang='ara', dpi=dpi, title=input_path.name
+        )
+        document = set_ocr_system(document, ocr_system)
+    else:
+        document = build_hocr(
+            result,
+            lang='ara',
+            dpi=dpi,
+            title=input_path.name,
+            ocr_system=ocr_system,
+            default_engine=default_engine,
+        )
+    validate_hocr(document)
+    Path(output_hocr).write_text(document, encoding='utf-8')
+    pages = getattr(result, 'pages', None)
+    page_text = pages[0].text if pages else ''
+    Path(output_text).write_text((page_text or '') + '\n', encoding='utf-8')
+
+
+def _image_dpi(input_file) -> int | None:
+    from PIL import Image
+
+    with Image.open(input_file) as image:
+        dpi_pair = image.info.get('dpi')
+    return round(float(dpi_pair[0])) if dpi_pair else None
+
+
+def _page_has_ink(input_file) -> bool | None:
+    image, _ = _open_page_image(input_file)
+    coverage = routing.ink_coverage(image)
+    if coverage is None:
+        return None
+    return coverage >= routing.DEFAULT_CONFIG.ink_coverage_threshold
+
+
+def _ensure_page_text(text: str, input_file, engine: str) -> None:
+    """Refuse to emit an inked page with no text; warn on a genuinely blank page."""
+    if str(text or '').strip():
+        return
+    inked = _page_has_ink(input_file)
+    label = Path(input_file).name
+    if inked is None or inked:
+        raise EmptyPageError(
+            f'{engine} returned no text for page {label} even though the page has ink; '
+            'refusing to emit an empty page'
+        )
+    log.warning('page %s is blank (no ink); recording an empty page', label)
+
+
+def _record_page(
+    input_file,
+    engine: str,
+    escalations=(),
+    *,
+    error: bool = False,
+) -> None:
+    label = Path(input_file).stem or Path(input_file).name
+    reasons = [escalation.reason for escalation in escalations]
+    detail = engine
+    if reasons:
+        detail += f'(escalated:{",".join(reasons)})'
+    _PAGE_ENGINES[label] = detail
+    _RUN_STATS.record(
+        engine=engine,
+        escalated=bool(reasons),
+        escalations=escalations,
+        error=error,
+    )
+
+
+def _print_summary() -> None:
+    print(_RUN_STATS.format(), file=sys.stderr)
+
+
+def _read_waraqa_page(input_file, options):
+    backend = _get_waraqa_backend(options)
+    return backend.read_page(input_file)
+
+
+def _generate_hocr_fast(input_file, output_hocr, output_text, options) -> None:
+    fast_started = _profile_now()
+    page = _read_waraqa_page(input_file, options)
+    _profile_record(
+        'fast_reader', fast_started, page=Path(input_file).name, route='fast'
+    )
+    _ensure_page_text(page.text, input_file, 'waraqa')
+    result = backend_waraqa.WaraqaResult(pages=[page])
+    writing_started = _profile_now()
+    _write_hocr_and_text(
+        result,
+        input_file,
+        output_hocr,
+        output_text,
+        options,
+        use_line_hocr=False,
+        default_engine='waraqa',
+        page_engine='waraqa',
+    )
+    _profile_record(
+        'text_layer_writing',
+        writing_started,
+        page=Path(input_file).name,
+        route='fast',
+        engine='waraqa',
+    )
+    _record_page(
+        input_file,
+        'waraqa',
+        error=not bool(str(page.text or '').strip()),
+    )
+    _print_summary()
+
+
+def _generate_hocr_accurate(input_file, output_hocr, output_text, options) -> None:
+    ns = _ns(options)
+    model_started = _profile_now()
+    result = _read_full_nuqta(input_file, options)
+    _profile_record(
+        'model_invocation',
+        model_started,
+        page=Path(input_file).name,
+        route='accurate',
+        engine='nuqta',
+    )
+    pages = getattr(result, 'pages', None) or []
+    text = str(getattr(pages[0], 'text', '') if pages else '')
+    _ensure_page_text(text, input_file, 'nuqta')
+    writing_started = _profile_now()
+    _write_hocr_and_text(
+        result,
+        input_file,
+        output_hocr,
+        output_text,
+        options,
+        use_line_hocr=bool(ns.line_hocr),
+        default_engine='nuqta',
+        page_engine='nuqta',
+    )
+    _profile_record(
+        'text_layer_writing',
+        writing_started,
+        page=Path(input_file).name,
+        route='accurate',
+        engine='nuqta',
+    )
+    _record_page(input_file, 'nuqta', error=not bool(text.strip()))
+    _print_summary()
+
+
+def _escalate_page_to_nuqta(
+    input_file,
+    output_hocr,
+    output_text,
+    options,
+    escalations,
+) -> None:
+    reasons = [escalation.reason for escalation in escalations]
+    model_started = _profile_now()
+    result = _read_full_nuqta(input_file, options)
+    _profile_record(
+        'model_invocation',
+        model_started,
+        page=Path(input_file).name,
+        route='escalated',
+        engine='nuqta',
+        reasons=reasons,
+    )
+    pages = getattr(result, 'pages', None) or []
+    text = str(getattr(pages[0], 'text', '') if pages else '')
+    _ensure_page_text(text, input_file, 'nuqta')
+    ns = _ns(options)
+    writing_started = _profile_now()
+    _write_hocr_and_text(
+        result,
+        input_file,
+        output_hocr,
+        output_text,
+        options,
+        use_line_hocr=bool(ns.line_hocr),
+        default_engine='nuqta',
+        page_engine='nuqta',
+    )
+    _profile_record(
+        'text_layer_writing',
+        writing_started,
+        page=Path(input_file).name,
+        route='escalated',
+        engine='nuqta',
+        reasons=reasons,
+    )
+    _record_page(
+        input_file,
+        'nuqta',
+        escalations,
+        error=not bool(text.strip()),
+    )
+    _print_summary()
+
+
+def _generate_hocr_auto(input_file, output_hocr, output_text, options) -> None:
+    fast_started = _profile_now()
+    try:
+        page = _read_waraqa_page(input_file, options)
+    except Exception as exc:
+        _profile_record(
+            'fast_reader',
+            fast_started,
+            page=Path(input_file).name,
+            route='auto',
+            error=type(exc).__name__,
+        )
+        log.warning(
+            'auto: Warqa failed on page %s (%s); escalating the whole page to Nuqta',
+            Path(input_file).name,
+            exc,
+        )
+        escalations = [routing.Escalation(routing.REASON_WARAQA_ERROR, str(exc))]
+        _escalate_page_to_nuqta(
+            input_file, output_hocr, output_text, options, escalations
+        )
+        return
+    _profile_record(
+        'fast_reader', fast_started, page=Path(input_file).name, route='auto'
+    )
+
+    decision_started = _profile_now()
+    image, _ = _open_page_image(input_file)
+    _observation, escalations = routing.evaluate_page(page, image)
+    _profile_record(
+        'escalation_decision',
+        decision_started,
+        page=Path(input_file).name,
+        route='auto',
+        warqa_line_count=_observation.warqa_line_count,
+        detected_line_count=_observation.detected_line_count,
+        warqa_chars=_observation.text_chars,
+        ink_coverage=_observation.ink_coverage,
+        table_scores=list(_observation.table_scores),
+        reasons=[escalation.reason for escalation in escalations],
+        escalated=bool(escalations),
+    )
+    if escalations:
+        log.info(
+            'auto: escalating page %s to Nuqta (%s)',
+            Path(input_file).name,
+            routing.format_reasons(escalations),
+        )
+        _escalate_page_to_nuqta(
+            input_file, output_hocr, output_text, options, escalations
+        )
+        return
+
+    _ensure_page_text(page.text, input_file, 'waraqa')
+    result = backend_waraqa.WaraqaResult(pages=[page])
+    writing_started = _profile_now()
+    _write_hocr_and_text(
+        result,
+        input_file,
+        output_hocr,
+        output_text,
+        options,
+        use_line_hocr=False,
+        default_engine='waraqa',
+        page_engine='waraqa',
+    )
+    _profile_record(
+        'text_layer_writing',
+        writing_started,
+        page=Path(input_file).name,
+        route='auto',
+        engine='waraqa',
+    )
+    _record_page(
+        input_file,
+        'waraqa',
+        error=not bool(str(page.text or '').strip()),
+    )
+    _print_summary()
+
+
+def engine_metadata(options) -> str:
+    """Return single-line metadata: engines, backend, model and quantisation."""
+    ns = _ns(options)
+    if ns.mode == 'fast':
+        return '; '.join(
+            (
+                'engine=waraqa',
+                f'waraqa={backend_waraqa.version()}',
+                'mode=fast',
+            )
+        )
+    backend = resolve_backend_name(ns)
+    if backend == 'llamacpp':
+        model_name, quant = backend_llamacpp.describe_model(
+            ns.model, ns.llamacpp_model
+        )
+        runtime = backend_llamacpp.detect_runtime() or 'unavailable'
+        fields = [
+            'backend=llamacpp',
+            f'runtime={_metadata_value(runtime)}',
+            f'model={_metadata_value(model_name)}',
+            f'quant={_metadata_value(quant)}',
+        ]
+    else:
+        device = _resolve_device(ns.device)
+        dtype = _resolve_dtype(ns.dtype, device)
+        fields = [
+            f'backend={backend}',
+            f'model={_metadata_value(ns.model)}',
+            'quant=none',
+            f'dtype={_metadata_value(dtype)}',
+        ]
+    fields.append(f'mode={ns.mode}')
+    if ns.mode == 'auto':
+        fields.append(f'waraqa={backend_waraqa.version()}')
+    return '; '.join(fields)
+
+
+def _creator_base(options) -> str:
+    return f'Nuqta OCR {__version__} [{engine_metadata(options)}]'
+
+
+def _pages_metadata() -> str:
+    return ','.join(
+        f'{label}:{_metadata_value(detail)}'
+        for label, detail in sorted(_PAGE_ENGINES.items())
+    )
+
+
 class NuqtaOcrEngine(OcrEngine):
     @staticmethod
     def version() -> str:
-        return f'ocrmypdf-nuqta {__version__} (nuqta-ocr {_nuqta_version()})'
+        return (
+            f'ocrmypdf-nuqta {__version__} '
+            f'(nuqta-ocr {_nuqta_version()}, waraqa {backend_waraqa.version()})'
+        )
 
     @staticmethod
     def creator_tag(options) -> str:
-        return f'Nuqta OCR {__version__} ({_ns(options).model})'
+        tag = _creator_base(options)
+        pages = _pages_metadata()
+        if pages:
+            tag += f'; pages={pages}'
+        return tag
 
     def __str__(self) -> str:
         return f'Nuqta OCR {__version__}'
@@ -330,39 +953,18 @@ class NuqtaOcrEngine(OcrEngine):
 
     @staticmethod
     def generate_hocr(input_file: Path, output_hocr: Path, output_text: Path, options) -> None:
-        from nuqta import read_lines, validate_hocr
-        from nuqta import to_hocr as line_to_hocr
-        from PIL import Image
-
-        ocr = _get_model(options)
         ns = _ns(options)
-        mode = ns.text_layer or 'as-written'
         try:
-            result = read_lines(
-                ocr,
-                [str(input_file)],
-                mode=mode,
-                max_new_tokens=ns.max_new_tokens,
-            )[0]
-        except ImportError as exc:
-            raise MissingDependencyError(
-                'Nuqta line segmentation requires NumPy and OpenCV; '
-                'install them with `pip install "ocrmypdf-nuqta[layout]"`'
-            ) from exc
-
-        page = result.pages[0]
-        with Image.open(input_file) as image:
-            dpi_pair = image.info.get('dpi')
-        dpi = round(float(dpi_pair[0])) if dpi_pair else None
-        # lang="ara" matters to OCRmyPDF: only ISO 639-2 Arabic maps to its
-        # Arabic font.  dir="rtl" is for other hOCR consumers and the spec.
-        if ns.line_hocr:
-            document = line_to_hocr(result, lang='ara', dpi=dpi, title=Path(input_file).name)
-        else:
-            document = build_hocr(result, lang='ara', dpi=dpi, title=Path(input_file).name)
-        validate_hocr(document)
-        Path(output_hocr).write_text(document, encoding='utf-8')
-        Path(output_text).write_text(page.text + '\n', encoding='utf-8')
+            if ns.mode == 'fast':
+                _generate_hocr_fast(input_file, output_hocr, output_text, options)
+            elif ns.mode == 'accurate':
+                _generate_hocr_accurate(input_file, output_hocr, output_text, options)
+            else:
+                _generate_hocr_auto(input_file, output_hocr, output_text, options)
+        except Exception:
+            _RUN_STATS.errors += 1
+            _print_summary()
+            raise
 
     @staticmethod
     def generate_pdf(input_file: Path, output_pdf: Path, output_text: Path, options) -> None:

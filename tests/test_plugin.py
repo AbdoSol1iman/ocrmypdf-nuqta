@@ -59,8 +59,12 @@ class FakeNuqta:
 @pytest.fixture(autouse=True)
 def clear_model_cache():
     plugin._MODELS.clear()
+    plugin._WARAQA_BACKENDS.clear()
+    plugin._reset_run_state()
     yield
     plugin._MODELS.clear()
+    plugin._WARAQA_BACKENDS.clear()
+    plugin._reset_run_state()
 
 
 def options(**overrides):
@@ -133,15 +137,20 @@ def test_check_options_forces_one_worker_and_validates_device(monkeypatch):
     plugin.check_options(tess)
     assert tess.jobs == 4
 
-    import torch
-
-    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setitem(sys.modules, 'torch', _FakeTorch(_FakeCuda(available=False)))
     with pytest.raises(MissingDependencyError, match='CUDA'):
         plugin.check_options(options(nuqta=plugin.NuqtaOptions(enabled=True, device='cuda')))
 
     monkeypatch.setattr(plugin.importlib.util, 'find_spec', lambda name: None if name == 'vllm' else object())
     with pytest.raises(MissingDependencyError, match='vllm'):
         plugin.check_options(options(nuqta=plugin.NuqtaOptions(enabled=True, backend='vllm')))
+
+
+def test_check_options_reports_missing_torch(monkeypatch):
+    """nuqta-ocr >=0.4.0 does not install torch; asking for CUDA must say so."""
+    monkeypatch.setitem(sys.modules, 'torch', None)
+    with pytest.raises(MissingDependencyError, match='PyTorch'):
+        plugin.check_options(options(nuqta=plugin.NuqtaOptions(enabled=True, device='cuda')))
 
 
 def test_engine_metadata_and_languages():
@@ -171,7 +180,7 @@ def test_generate_hocr_writes_word_level_boxes(tmp_path, monkeypatch):
     hocr_path, text_path = tmp_path / 'page.hocr', tmp_path / 'page.txt'
 
     plugin.NuqtaOcrEngine.generate_hocr(
-        input_file=image_path, output_hocr=hocr_path, output_text=text_path, options=options()
+        input_file=image_path, output_hocr=hocr_path, output_text=text_path, options=options(nuqta=plugin.NuqtaOptions(enabled=True, mode='accurate'))
     )
 
     document = hocr_path.read_text(encoding='utf-8')
@@ -210,7 +219,7 @@ def test_generate_hocr_reuses_one_model(tmp_path, monkeypatch):
             input_file=image_path,
             output_hocr=tmp_path / f'{number}.hocr',
             output_text=tmp_path / f'{number}.txt',
-            options=options(),
+            options=options(nuqta=plugin.NuqtaOptions(enabled=True, mode='accurate')),
         )
     assert len(loads) == 1
     assert len(fake.calls) == 2
@@ -227,7 +236,7 @@ def test_generate_hocr_missing_layout_deps_error(tmp_path, monkeypatch):
             input_file=image_path,
             output_hocr=tmp_path / 'page.hocr',
             output_text=tmp_path / 'page.txt',
-            options=options(),
+            options=options(nuqta=plugin.NuqtaOptions(enabled=True, mode='accurate')),
         )
 
 
@@ -254,7 +263,7 @@ def test_short_crop_regression_keeps_all_lines(tmp_path, monkeypatch):
             input_file=crop_path,
             output_hocr=hocr_path,
             output_text=text_path,
-            options=options(),
+            options=options(nuqta=plugin.NuqtaOptions(enabled=True, mode='accurate')),
         )
         root = ET.fromstring(hocr_path.read_text(encoding='utf-8'))
         lines = root.findall(f'.//{XHTML}span[@class="ocr_line"]')
@@ -267,7 +276,7 @@ def test_sandwich_renderer_is_rejected(tmp_path):
             input_file=tmp_path / 'page.png',
             output_pdf=tmp_path / 'page.pdf',
             output_text=tmp_path / 'page.txt',
-            options=options(),
+            options=options(nuqta=plugin.NuqtaOptions(enabled=True, mode='accurate')),
         )
 
 
@@ -286,7 +295,10 @@ def _render_e2e_pdfs(tmp_path, monkeypatch, expected_lines: list[str]) -> tuple[
     # Render directly via OCRmyPDF's hOCR parser + fpdf2 renderer (always works without tesseract).
     hocr_path = tmp_path / 'direct.hocr'
     text_path = tmp_path / 'direct.txt'
-    plugin.NuqtaOcrEngine.generate_hocr(sample_png, hocr_path, text_path, options())
+    plugin.NuqtaOcrEngine.generate_hocr(
+        sample_png, hocr_path, text_path,
+        options(nuqta=plugin.NuqtaOptions(enabled=True, mode='accurate')),
+    )
     direct_pdf = tmp_path / 'direct.pdf'
     Fpdf2PdfRenderer(
         HocrParser(hocr_path).parse(),
@@ -318,6 +330,7 @@ def _render_e2e_pdfs(tmp_path, monkeypatch, expected_lines: list[str]) -> tuple[
         optimize=0,
         progress_bar=False,
         jobs=1,
+        nuqta_mode='accurate',
     )
     assert exit_code == ocrmypdf.ExitCode.ok
     full_extracted = _strip_bidi_controls(
