@@ -40,7 +40,7 @@ from .words import build_hocr, set_ocr_system
 
 log = logging.getLogger(__name__)
 
-__version__ = '0.1.0'
+__version__ = '0.1.1'
 DEFAULT_MODEL = 'nuqta-0.8b'
 
 MODEL_ALIASES: dict[str, str] = {
@@ -350,6 +350,8 @@ def check_options(options) -> None:
         return  # Tesseract or none stays active; do not alter jobs or require CUDA/vLLM
 
     _install_profile_hooks()
+    if getattr(options, 'ocr_engine', 'auto') in (None, 'auto'):
+        options.ocr_engine = 'nuqta'
     ns = _ns(options)
     mode = ns.mode
     _reset_run_state()
@@ -485,10 +487,11 @@ def _load_ocr(options):
 def _get_model(options):
     ns = _ns(options)
     device = _resolve_device(ns.device)
+    backend = resolve_backend_name(ns)
     dtype = _resolve_dtype(ns.dtype, device)
     key = (
         ns.model,
-        ns.backend,
+        backend,
         device,
         dtype,
         ns.llamacpp_model,

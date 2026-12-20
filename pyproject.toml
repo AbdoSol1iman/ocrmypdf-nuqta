@@ -1,6 +1,6 @@
 [project]
 name = "ocrmypdf-nuqta"
-version = "0.1.0"
+version = "0.1.1"
 description = "OCRmyPDF engine plugin: Warqa fast page OCR with Nuqta Arabic fallback and word-level hOCR"
 readme = "README.md"
 license = "Apache-2.0"
@@ -24,11 +24,12 @@ dependencies = [
   "waraqa==0.1.2",
   "pydantic>=2",
   "opencv-python-headless",
+  "Pillow",
 ]
 
 [project.optional-dependencies]
 layout = ["numpy>=1.24", "opencv-python-headless>=4.8"]
-dev = ["pytest>=8", "lxml>=5"]
+dev = ["pytest>=8", "lxml>=5", "img2pdf"]
 llamacpp = ["llama-cpp-python>=0.3.38"]
 torch = ["nuqta-ocr[torch]>=0.4.0"]
 vllm = ["nuqta-ocr[vllm]>=0.4.0"]
@@ -52,4 +53,10 @@ build-backend = "hatchling.build"
 packages = ["src/ocrmypdf_nuqta"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/", "tests/", "scripts/", "bench/", "README.md", "MEASUREMENTS.md", "LICENSE"]
+only-include = [
+  "src/ocrmypdf_nuqta",
+  "tests",
+  "README.md",
+  "LICENSE",
+  "pyproject.toml",
+]

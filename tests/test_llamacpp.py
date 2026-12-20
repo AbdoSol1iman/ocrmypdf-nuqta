@@ -1016,7 +1016,7 @@ def test_creator_tag_records_llamacpp_backend_model_and_quantisation(monkeypatch
         options(nuqta=plugin.NuqtaOptions(backend='llamacpp'))
     )
     assert '\n' not in tag
-    assert 'Nuqta OCR 0.1.0' in tag
+    assert f'Nuqta OCR {plugin.__version__}' in tag
     assert 'backend=llamacpp' in tag
     assert 'runtime=llama-mtmd-cli' in tag
     assert 'model=nuqta-ocr-0.8b-Q4_K_M.gguf' in tag

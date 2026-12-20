@@ -533,6 +533,8 @@ def _materialise_boxes(
     i = j = 0
     m = len(segments)
     while i < len(token_texts) and j < m:
+        if not choice[i][j]:
+            return [None] * len(token_texts)
         kind, step = choice[i][j]
         if kind == 'pair':
             boxes.append(_xrange_box(segments[j], segments[j]))
@@ -599,6 +601,9 @@ def align_tokens(
             dp[i][j], choice[i][j] = _cell_choice(
                 dp, exp, widths, observed, i, j, n, m
             )
+
+    if dp[0][0] == NEG:
+        return [None] * n, dp[0][0]
 
     return (
         _materialise_boxes(choice, token_texts, segments, direction),

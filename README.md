@@ -1,35 +1,53 @@
 # ocrmypdf-nuqta
 
+[![PyPI version](https://img.shields.io/pypi/v/ocrmypdf-nuqta.svg)](https://pypi.org/project/ocrmypdf-nuqta/)
+[![Python >=3.11](https://img.shields.io/pypi/pyversions/ocrmypdf-nuqta.svg)](https://pypi.org/project/ocrmypdf-nuqta/)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 An **alpha** [OCRmyPDF](https://ocrmypdf.readthedocs.io/) engine plugin for
 Arabic OCR with fast/accurate page routing:
 
 - **Warqa** (`waraqa==0.1.2`, Apache-2.0, ONNX, no PyTorch) reads a whole page
   quickly. Its ~228 MB models download automatically on first use.
 - **Nuqta** (`nuqta-ocr>=0.4.0`) is the accurate whole-page fallback, with
-  faithful tashkeel and word-level hOCR.
+  faithful *tashkeel* (diacritics) and word-level hOCR.
 
 Warqa is tried first in the default `auto` mode. A page that looks unreliable
 is re-read in full by Nuqta. Lines are never mixed between engines.
+
+**PyPI:** https://pypi.org/project/ocrmypdf-nuqta/
+
+## What's new in 0.1.1
+
+- Fixed a crash (`ValueError`) in word-level alignment on dense/long lines; such lines now fall back to proportional word boxes.
+- Selecting Nuqta via `--ocr-engine nuqta`, `--nuqta` or `--nuqta-*` no longer requires the `tesseract` binary and no longer applies Tesseract image downsampling.
+- Fixed duplicate model loads when mixing `backend='auto'` with an explicit backend.
 
 ## Project status
 
 | Item | Status |
 | --- | --- |
-| Maturity | Alpha (`0.1.0`) |
+| Maturity | Alpha (`0.1.1`) on [PyPI](https://pypi.org/project/ocrmypdf-nuqta/) |
 | Scope | Single-column Arabic pages, one worker (`--jobs 1`) |
-| OCRmyPDF | `ocrmypdf>=17.13,<18` |
+| OCRmyPDF | `ocrmypdf>=17.13,<18` (`fpdf2` renderer; `--pdf-renderer sandwich` unsupported) |
 | Nuqta | `nuqta-ocr>=0.4.0` (CPU llama.cpp fallback or PyTorch/vLLM) |
 | Warqa | `waraqa==0.1.2` (included in the base install) |
-| Default OCR engine | Tesseract; select `--ocr-engine nuqta` to use this plugin |
+| Python support | `>=3.11` |
+| Default OCR engine | Tesseract; select `--ocr-engine nuqta`, `--nuqta`, or `--nuqta-*` to use this plugin |
 | Default routing mode | `auto` (Warqa first, whole-page Nuqta escalation) |
-| Test suite | Passing (`115 passed, 1 xfailed`: digit order); fake engines and mocked inference, no model download or network |
-| Real-model runs | Warqa on text/table/timetable pages; Nuqta via `llama.cpp` on CPU and Transformers on a Colab T4 |
+| Test suite | Passing (1 `xfail`: Arabic-Indic digit order on OCRmyPDF `>=17.14`); fake engines and mocked inference, no model download or network |
+| Real-model runs | Warqa on text/table/timetable pages; Nuqta `0.1.1` (from TestPyPI) with `nuqta-0.8b` on Colab T4 (3 book pages, `tesseract` uninstalled), plus `llama.cpp` on CPU |
 
 ### Verified
 
 - `ocrmypdf --ocr-engine nuqta --nuqta-mode auto -l ara in.pdf out.pdf`
   runs Warqa first and escalates to Nuqta for every firing routing rule or a
   Warqa failure (covered by tests and real-model runs).
+- End-to-end execution of `0.1.1` (installed from TestPyPI) with real
+  `nuqta-0.8b` weights on a Colab T4 GPU (3 book pages, `tesseract`
+  uninstalled) via `ocrmypdf --nuqta -l ara --nuqta-device cuda --force-ocr`,
+  exiting with code `0` and producing a searchable PDF whose `pdftotext` output
+  matched the printed page for normal vocalized lines.
 - Each routing rule is unit-tested: low text volume, empty text on an inked
   page, table region detected, and line-count shortfall.
 - A normal text page stays on Warqa; a mocked empty Warqa page escalates to
@@ -42,12 +60,17 @@ is re-read in full by Nuqta. Lines are never mixed between engines.
   for that page; a truly blank page logs a warning and is counted as an error.
 - `ocrmypdf-nuqta download-model` fetches the Nuqta GGUF + mmproj files with
   size and SHA-256 checks, partial-download resume and restart rules.
+- Tesseract remains the default OCR engine unless Nuqta is explicitly requested
+  via `--ocr-engine nuqta`, `--nuqta`, or any `--nuqta-*` flag (and explicit
+  `--ocr-engine tesseract` / `none` overrides `--nuqta-*`).
+- Automatic plugin discovery via OCRmyPDF's `ocrmypdf` entry point in a clean
+  environment.
 - The unit and end-to-end tests run against fake engines and mocked inference:
   no GPU, no model download and no network are required.
 
 ### Not verified yet
 
-- The `4B` Nuqta model and the `vllm` backend through the plugin.
+- The `4B` Nuqta model (`nuqta-4b`) and the `vllm` backend through the plugin.
 - Copying and searching Arabic-Indic digits or mixed Arabic/Latin text in
   every PDF reader.
 - Accuracy loss from 4-bit (`Q4_K_M`) Nuqta quantisation versus the
@@ -105,7 +128,7 @@ Each page records the engine that produced it:
 - **PDF `/Creator`:** engine configuration plus per-page engines, for example:
 
   ```text
-  OCRmyPDF 17.15.1 / Nuqta OCR 0.1.0 [backend=llamacpp; runtime=llama-mtmd-cli; model=nuqta-ocr-0.8b-Q4_K_M.gguf; quant=Q4_K_M; mode=auto; waraqa=0.1.2]; pages=000001_ocr:waraqa,000002_ocr:nuqta(escalated:table_detected)
+  OCRmyPDF 17.15.1 / Nuqta OCR 0.1.1 [backend=llamacpp; runtime=llama-mtmd-cli; model=nuqta-ocr-0.8b-Q4_K_M.gguf; quant=Q4_K_M; mode=auto; waraqa=0.1.2]; pages=000001_ocr:waraqa,000002_ocr:nuqta(escalated:table_detected)
   ```
 
 - **stderr:** one-line cumulative routing summary printed as pages finish:
@@ -146,8 +169,14 @@ shortfalls and hands the whole page to Nuqta.
   - On a CUDA GPU: `[torch]` (or `[vllm]`) extra.
   - On a CPU-only machine: `[llamacpp]` extra and the Nuqta GGUF + mmproj
     files, or a prebuilt `llama-mtmd-cli` on `PATH`.
-- Tesseract is only needed when using OCRmyPDF's default Tesseract engine.
-  Selecting `--ocr-engine nuqta` bypasses Tesseract checks.
+- `tesseract-ocr` (`tesseract` binary on `PATH`) is **not** needed when Nuqta
+  is selected via `--ocr-engine nuqta`, `--nuqta`, or `--nuqta-*` (verified
+  both with a fake Nuqta engine and `PATH` cleared, and with a real
+  `nuqta-0.8b` run of `0.1.1` on Colab T4 with `tesseract` uninstalled). The
+  default path (no Nuqta flag) still uses Tesseract and requires it. Other
+  OCRmyPDF stages or plugins that might invoke `tesseract` are untested.
+- `poppler-utils` (`pdftotext`) is optional, recommended if verifying extracted
+  PDF text layers or running the test/check scripts.
 - The `layout` extra is optional; its OpenCV/NumPy dependencies are already
   pulled in by the base `opencv-python-headless` requirement.
 
@@ -296,24 +325,37 @@ ocrmypdf-nuqta download-model --force
   selects `transformers`. This is the practical choice for dense pages and
   tables.
 
+### GPU check and benchmark scripts
+
+Run [`scripts/colab_check.sh`](scripts/colab_check.sh) on a GPU machine (such
+as Google Colab) to install dependencies, run OCRmyPDF with Nuqta, time the run,
+and inspect extracted text with `pdftotext` and PyMuPDF:
+
+```bash
+bash scripts/colab_check.sh book.pdf out.pdf nuqta-0.8b
+```
+
+For multi-page VRAM sampling and per-page auditing, see
+[`scripts/gpu_e2e.py`](scripts/gpu_e2e.py).
+
 ## Architecture
 
-- `ocrmypdf_nuqta/__init__.py`: OCRmyPDF plugin hooks, option validation,
+- [`src/ocrmypdf_nuqta/__init__.py`](src/ocrmypdf_nuqta/__init__.py): OCRmyPDF plugin hooks, option validation,
   `auto`/`fast`/`accurate` dispatch, whole-page escalation, empty-page guards,
   per-page provenance, PDF metadata and stderr summary.
-- `ocrmypdf_nuqta/routing.py`: centralized `RoutingConfig` defaults,
+- [`src/ocrmypdf_nuqta/routing.py`](src/ocrmypdf_nuqta/routing.py): centralized `RoutingConfig` defaults,
   `PageObservation`, the four pure escalation rules, `decide`,
   `evaluate_page`, `Escalation` and `RunStats`.
-- `ocrmypdf_nuqta/backend_waraqa.py`: Warqa page backend. Runs
+- [`src/ocrmypdf_nuqta/backend_waraqa.py`](src/ocrmypdf_nuqta/backend_waraqa.py): Warqa page backend. Runs
   `waraqa <page.png> --page -o <outdir>`, reads `book.txt`, strips
   `--- ص N ---` page separators, parses line boxes and table assets from the
   page JSON, and exposes `read_page` / `read_many`.
-- `ocrmypdf_nuqta/backend_llamacpp.py`: CPU `llama-mtmd-cli` /
+- [`src/ocrmypdf_nuqta/backend_llamacpp.py`](src/ocrmypdf_nuqta/backend_llamacpp.py): CPU `llama-mtmd-cli` /
   `llama-cpp-python` backend implementing `read_many`, plus the checked
   resumable model downloader.
-- `ocrmypdf_nuqta/words.py`: proportional word-box splitter and word-level
+- [`src/ocrmypdf_nuqta/words.py`](src/ocrmypdf_nuqta/words.py): proportional word-box splitter and word-level
   hOCR builder, including `ocr-engine` attributes and `ocr-system` metadata.
-- `ocrmypdf_nuqta/cli.py` and `ocrmypdf_nuqta/__main__.py`:
+- [`src/ocrmypdf_nuqta/cli.py`](src/ocrmypdf_nuqta/cli.py) and [`src/ocrmypdf_nuqta/__main__.py`](src/ocrmypdf_nuqta/__main__.py):
   `ocrmypdf-nuqta download-model` console command.
 - `tests/`: `test_routing.py` (each rule and config), `test_waraqa.py`
   (page pipeline, separator stripping, parsing, errors), `test_auto_mode.py`
@@ -336,9 +378,14 @@ ocrmypdf-nuqta download-model --force
   the PDF tool or viewer.
 - **Diacritic-sensitive search:** searchable text is vocalized; viewers match
   queries against the text layer, so unvocalized queries do not match
-  vocalized text.
+  vocalized text. Use `--nuqta-text-layer bare` if unvocalized search recall is
+  prioritized over faithful vocalized copy/paste.
 - **Renderer support:** `--pdf-renderer sandwich` is not supported; use the
   default `fpdf2` hOCR renderer.
+- **Arabic font warning:** If no installed font provides Arabic glyphs,
+  OCRmyPDF warns and writes an invisible text layer that remains searchable and
+  copyable but appears blank when highlighted; installing the `NotoSansArabic`
+  font family fixes rendering.
 - **First-use download:** Warqa downloads its ONNX models on first use, so the
   first run needs network access and extra time.
 
