@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -60,6 +61,8 @@ _WARAQA_REQUIRED_BOOK_MODELS = (
     'book/english.onnx',
 )
 _WARAQA_THREADS = 4
+_INPROCESS_MODELS: Any | None = None
+_INPROCESS_LOCK = threading.Lock()
 _WARAQA_THREADED_CLI = (
     'import sys, onnxruntime as _ort\n'
     '_orig = _ort.InferenceSession\n'
@@ -291,6 +294,67 @@ def _parse_page(
     )
 
 
+def _inprocess_available() -> bool:
+    """Return True when ``waraqa`` can be imported in the current Python process."""
+    if 'waraqa' in sys.modules:
+        return sys.modules['waraqa'] is not None
+    try:
+        return importlib.util.find_spec('waraqa') is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _apply_waraqa_env(env: dict[str, str] | os._Environ[str]) -> None:
+    """Apply thread and cache-gated offline defaults to *env*."""
+    env.setdefault('OMP_NUM_THREADS', str(_WARAQA_THREADS))
+    if _models_cached(env):
+        env.setdefault('HF_HUB_OFFLINE', '1')
+        env.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
+
+
+def _get_inprocess_models() -> Any:
+    """Lazily load and cache all Warqa ONNX sessions once per process."""
+    global _INPROCESS_MODELS
+    with _INPROCESS_LOCK:
+        if _INPROCESS_MODELS is not None:
+            return _INPROCESS_MODELS
+        _apply_waraqa_env(os.environ)
+        started = _profile_now()
+        ort = None
+        orig_session = None
+        try:
+            import onnxruntime as ort
+            from waraqa.book.convert import load_models_from_paths, resolve_model_paths
+
+            orig_session = ort.InferenceSession
+
+            def _no_arena_session(path, sess_options=None, *args, **kwargs):
+                so = ort.SessionOptions() if sess_options is None else sess_options
+                so.enable_cpu_mem_arena = False
+                return orig_session(path, so, *args, **kwargs)
+
+            ort.InferenceSession = _no_arena_session
+            paths = resolve_model_paths()
+            models = load_models_from_paths(paths, threads=_WARAQA_THREADS)
+        except ImportError as exc:
+            raise MissingDependencyError(_INSTALL_HINT) from exc
+        except Exception as exc:
+            raise WaraqaError(f'Could not load Warqa models in-process: {exc}') from exc
+        finally:
+            if ort is not None and orig_session is not None:
+                ort.InferenceSession = orig_session
+            _profile_record('waraqa_model_load', started, threads=_WARAQA_THREADS)
+        _INPROCESS_MODELS = models
+        return models
+
+
+def release_inprocess_models() -> None:
+    """Release cached in-process Warqa sessions at the end of a run."""
+    global _INPROCESS_MODELS
+    with _INPROCESS_LOCK:
+        _INPROCESS_MODELS = None
+
+
 def _resolve_command() -> list[str] | None:
     """Return the command that runs the Warqa page CLI, or ``None``."""
     executable = shutil.which('waraqa')
@@ -335,21 +399,38 @@ class WaraqaBackend:
         command = _resolve_command()
         if command is None:
             raise MissingDependencyError(_INSTALL_HINT)
-        try:
-            in_current_python = importlib.util.find_spec('waraqa') is not None
-        except (ImportError, ValueError):
-            in_current_python = False
-        if in_current_python:
+        if _inprocess_available():
             return [sys.executable, '-c', _WARAQA_THREADED_CLI]
         return command
 
+    def _use_inprocess(self) -> bool:
+        return (
+            self._command is None
+            and type(self)._command_line is WaraqaBackend._command_line
+            and _inprocess_available()
+        )
+
     def _subprocess_env(self) -> dict[str, str]:
         env = os.environ.copy()
-        env.setdefault('OMP_NUM_THREADS', str(_WARAQA_THREADS))
-        if _models_cached(env):
-            env.setdefault('HF_HUB_OFFLINE', '1')
-            env.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
+        _apply_waraqa_env(env)
         return env
+
+    def _run_inprocess(self, image_path: Path, outdir: Path) -> None:
+        models = _get_inprocess_models()
+        started = _profile_now()
+        try:
+            from waraqa.book.convert import convert
+
+            convert([image_path], outdir, models=models, workers=1)
+        except Exception as exc:
+            raise WaraqaError(f'Warqa failed for {image_path}: {exc}') from exc
+        finally:
+            _profile_record(
+                'waraqa_inprocess',
+                started,
+                image=image_path.name,
+                threads=_WARAQA_THREADS,
+            )
 
     def _run(self, image_path: Path, outdir: Path) -> None:
         command = self._command_line() + [str(image_path), '--page', '-o', str(outdir)]
@@ -397,7 +478,10 @@ class WaraqaBackend:
         started = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix='ocrmypdf-nuqta-waraqa-') as tmp:
             outdir = Path(tmp)
-            self._run(image_path, outdir)
+            if self._use_inprocess():
+                self._run_inprocess(image_path, outdir)
+            else:
+                self._run(image_path, outdir)
             parse_started = _profile_now()
             book_path = outdir / 'book.txt'
             if not book_path.is_file():

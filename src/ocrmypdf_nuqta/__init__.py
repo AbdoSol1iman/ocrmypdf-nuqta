@@ -22,11 +22,12 @@ import sys
 import threading
 import time
 from argparse import ArgumentParser
+from collections import Counter
 from pathlib import Path
 from typing import Literal
 
 from ocrmypdf import hookimpl
-from ocrmypdf.exceptions import MissingDependencyError
+from ocrmypdf.exceptions import ExitCode, ExitCodeException, MissingDependencyError
 from ocrmypdf.pluginspec import OcrEngine, OrientationConfidence
 from pydantic import BaseModel, Field, field_validator
 
@@ -56,11 +57,19 @@ _WARAQA_BACKENDS: dict[tuple, object] = {}
 _WARAQA_LOCK = threading.Lock()
 _PAGE_ENGINES: dict[str, str] = {}
 _RUN_STATS = routing.RunStats()
+_EMPTY_PAGES: int = 0
+_EMPTY_INKED: int = 0
+_EMPTY_BLANK: int = 0
+_EMPTY_ENGINES: Counter[str] = Counter()
+_EMPTY_REPORTED: bool = False
+_EXPECTED_PAGES: int | None = None
 _CPU_WARNED = False
 
 
-class EmptyPageError(RuntimeError):
-    """Raised instead of silently emitting a page that has ink but no text."""
+class EmptyPageError(ExitCodeException, RuntimeError):
+    """Raised instead of silently emitting a document with no extracted text."""
+
+    exit_code = ExitCode.other_error
 
 
 class NuqtaOptions(BaseModel):
@@ -534,9 +543,15 @@ def _get_waraqa_backend(options):
 
 def _reset_run_state() -> None:
     """Clear per-run routing provenance and summary counters."""
-    global _RUN_STATS
+    global _RUN_STATS, _EMPTY_PAGES, _EMPTY_INKED, _EMPTY_BLANK, _EMPTY_REPORTED, _EXPECTED_PAGES
     _RUN_STATS = routing.RunStats()
     _PAGE_ENGINES.clear()
+    _EMPTY_PAGES = 0
+    _EMPTY_INKED = 0
+    _EMPTY_BLANK = 0
+    _EMPTY_ENGINES.clear()
+    _EMPTY_REPORTED = False
+    _EXPECTED_PAGES = None
 
 
 def _read_full_nuqta(input_file, options):
@@ -627,17 +642,56 @@ def _page_has_ink(input_file) -> bool | None:
 
 
 def _ensure_page_text(text: str, input_file, engine: str) -> None:
-    """Refuse to emit an inked page with no text; warn on a genuinely blank page."""
-    if str(text or '').strip():
+    """Count pages that yielded zero extracted characters without warning per page."""
+    global _EMPTY_PAGES, _EMPTY_INKED, _EMPTY_BLANK
+    if ''.join(str(text or '').split()):
         return
     inked = _page_has_ink(input_file)
-    label = Path(input_file).name
+    _EMPTY_PAGES += 1
+    _EMPTY_ENGINES[engine] += 1
     if inked is None or inked:
-        raise EmptyPageError(
-            f'{engine} returned no text for page {label} even though the page has ink; '
-            'refusing to emit an empty page'
+        _EMPTY_INKED += 1
+    else:
+        _EMPTY_BLANK += 1
+
+
+def _empty_page_reason() -> str:
+    engines = ', '.join(
+        f'{name}={count}' for name, count in sorted(_EMPTY_ENGINES.items())
+    )
+    prefix = f'engine: {engines}; ' if engines else ''
+    if _EMPTY_INKED > 0 and _EMPTY_BLANK > 0:
+        return (
+            f'{prefix}{_EMPTY_INKED} with ink/image content — likely no Arabic on the page, '
+            f'or the engine returned nothing; {_EMPTY_BLANK} blank/no ink'
         )
-    log.warning('page %s is blank (no ink); recording an empty page', label)
+    if _EMPTY_INKED > 0:
+        return f'{prefix}likely no Arabic on the page, or the engine returned nothing'
+    return f'{prefix}pages appear blank (no ink detected)'
+
+
+def _finalize_empty_pages() -> None:
+    """Emit one end-of-run summary warning for partial empties, or fail if all are empty."""
+    global _EMPTY_REPORTED
+    total = _RUN_STATS.pages
+    if total == 0 or _EMPTY_PAGES == 0:
+        return
+    if _EMPTY_PAGES >= total:
+        _EMPTY_REPORTED = True
+        page_word = 'page' if total == 1 else 'pages'
+        raise EmptyPageError(
+            f'Nuqta OCR produced no text on all {total} {page_word} '
+            f'({_empty_page_reason()}); refusing to write an empty PDF'
+        )
+    if _EMPTY_REPORTED:
+        return
+    _EMPTY_REPORTED = True
+    log.warning(
+        'Nuqta OCR produced no text on %d of %d pages (%s).',
+        _EMPTY_PAGES,
+        total,
+        _empty_page_reason(),
+    )
 
 
 def _record_page(
@@ -930,6 +984,10 @@ class NuqtaOcrEngine(OcrEngine):
 
     @staticmethod
     def creator_tag(options) -> str:
+        try:
+            _finalize_empty_pages()
+        finally:
+            backend_waraqa.release_inprocess_models()
         tag = _creator_base(options)
         pages = _pages_metadata()
         if pages:
@@ -968,12 +1026,29 @@ class NuqtaOcrEngine(OcrEngine):
             _RUN_STATS.errors += 1
             _print_summary()
             raise
+        if _EXPECTED_PAGES is not None and _RUN_STATS.pages >= _EXPECTED_PAGES:
+            try:
+                _finalize_empty_pages()
+            finally:
+                backend_waraqa.release_inprocess_models()
 
     @staticmethod
     def generate_pdf(input_file: Path, output_pdf: Path, output_text: Path, options) -> None:
         raise NotImplementedError(
             'ocrmypdf-nuqta supports the hOCR path only; use --pdf-renderer fpdf2 (the default)'
         )
+
+
+@hookimpl
+def validate(pdfinfo, options) -> None:
+    """Record expected page count so end-of-document empty checks can fire."""
+    global _EXPECTED_PAGES
+    if not _is_nuqta_selected(options):
+        return
+    if pdfinfo is None or getattr(options, 'pages', None):
+        _EXPECTED_PAGES = None
+        return
+    _EXPECTED_PAGES = len(pdfinfo)
 
 
 @hookimpl

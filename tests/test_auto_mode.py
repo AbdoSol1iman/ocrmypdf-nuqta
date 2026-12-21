@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
+import ocrmypdf
 import pytest
 from nuqta import Line, LinePage, LineResult
 from ocrmypdf.cli import get_options_and_plugins
@@ -300,7 +302,7 @@ def test_fast_mode_uses_warqa_only_and_never_loads_nuqta(tmp_path, monkeypatch, 
     assert 'pages=1 fast=1 escalated=0' in summary
 
 
-def test_fast_mode_empty_inked_page_raises_and_writes_nothing(
+def test_fast_mode_empty_inked_page_fails_at_end_of_document(
     tmp_path, monkeypatch, capsys
 ):
     image_path = tmp_path / 'page.png'
@@ -310,11 +312,10 @@ def test_fast_mode_empty_inked_page_raises_and_writes_nothing(
     monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.05)
     hocr_path, text_path = tmp_path / 'page.hocr', tmp_path / 'page.txt'
     opts = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='fast'))
-    with pytest.raises(plugin.EmptyPageError, match='has ink'):
-        plugin.NuqtaOcrEngine.generate_hocr(image_path, hocr_path, text_path, opts)
-    assert not hocr_path.exists()
-    assert not text_path.exists()
+    plugin.NuqtaOcrEngine.generate_hocr(image_path, hocr_path, text_path, opts)
     assert 'errors=1' in last_summary(capsys.readouterr().err)
+    with pytest.raises(plugin.EmptyPageError, match='all 1 page'):
+        plugin.NuqtaOcrEngine.creator_tag(opts)
 
 
 def test_accurate_mode_uses_nuqta_only(tmp_path, monkeypatch, capsys):
@@ -339,7 +340,7 @@ def test_accurate_mode_uses_nuqta_only(tmp_path, monkeypatch, capsys):
     assert 'pages=page:nuqta' in plugin.NuqtaOcrEngine.creator_tag(opts)
 
 
-def test_auto_empty_nuqta_after_escalation_raises_and_writes_nothing(
+def test_auto_empty_nuqta_after_escalation_fails_at_end_of_document(
     tmp_path, monkeypatch, capsys
 ):
     image_path = tmp_path / 'page.png'
@@ -354,11 +355,10 @@ def test_auto_empty_nuqta_after_escalation_raises_and_writes_nothing(
     monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
     hocr_path, text_path = tmp_path / 'page.hocr', tmp_path / 'page.txt'
     opts = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto'))
-    with pytest.raises(plugin.EmptyPageError, match='has ink'):
-        plugin.NuqtaOcrEngine.generate_hocr(image_path, hocr_path, text_path, opts)
-    assert not hocr_path.exists()
-    assert not text_path.exists()
+    plugin.NuqtaOcrEngine.generate_hocr(image_path, hocr_path, text_path, opts)
     assert 'errors=1' in last_summary(capsys.readouterr().err)
+    with pytest.raises(plugin.EmptyPageError, match='all 1 page'):
+        plugin.NuqtaOcrEngine.creator_tag(opts)
 
 
 def test_run_summary_and_pdf_metadata_accumulate_per_page(
@@ -394,3 +394,234 @@ def test_run_summary_and_pdf_metadata_accumulate_per_page(
     tag = plugin.NuqtaOcrEngine.creator_tag(opts)
     assert 'pages=page1:waraqa,page2:nuqta(escalated:table_detected)' in tag
     assert '\n' not in tag
+
+
+def _make_multipage_pdf(path: Path, count: int) -> None:
+    images = []
+    for _ in range(count):
+        image = Image.new('RGB', (600, 800), 'white')
+        draw = ImageDraw.Draw(image)
+        for y in (100, 200, 300):
+            for x in range(80, 520, 20):
+                draw.rectangle((x, y, x + 8, y + 30), fill='black')
+        images.append(image)
+    images[0].save(
+        path,
+        save_all=True,
+        append_images=images[1:],
+        resolution=200.0,
+    )
+
+
+def test_partial_empty_document_warns_once_and_keeps_exit_code_zero(
+    tmp_path, monkeypatch, caplog
+):
+    input_pdf = tmp_path / 'partial.pdf'
+    output_pdf = tmp_path / 'out.pdf'
+    _make_multipage_pdf(input_pdf, 3)
+
+    page_map = {
+        '000001_ocr.png': normal_page(),
+        '000002_ocr.png': empty_page(),
+        '000003_ocr.png': normal_page(),
+    }
+    monkeypatch.setattr(backend_waraqa, 'ensure_available', lambda: None)
+    monkeypatch.setattr(
+        plugin,
+        '_load_waraqa_backend',
+        lambda opts: FakeWaraqaBackend(lambda path: page_map[Path(path).name]),
+    )
+    monkeypatch.setattr(
+        plugin,
+        '_read_full_nuqta',
+        lambda input_file, opts: nuqta_result(''),
+    )
+    monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
+    monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.05)
+
+    with caplog.at_level(logging.WARNING):
+        exit_code = ocrmypdf.ocr(
+            input_pdf,
+            output_pdf,
+            ocr_engine='nuqta',
+            nuqta_mode='auto',
+            language=['ara'],
+            output_type='pdf',
+            jobs=1,
+            progress_bar=False,
+        )
+
+    assert exit_code == ocrmypdf.ExitCode.ok
+    assert output_pdf.is_file()
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and record.name == 'ocrmypdf_nuqta'
+    ]
+    assert len(warnings) == 1
+    assert '1 of 3 pages' in warnings[0]
+    assert 'engine: nuqta=1' in warnings[0]
+    assert 'no Arabic on the page' in warnings[0]
+    assert 'engine returned nothing' in warnings[0]
+
+
+def test_all_empty_document_fails_loudly_without_writing_pdf(
+    tmp_path, monkeypatch, caplog
+):
+    input_pdf = tmp_path / 'all_empty.pdf'
+    output_pdf = tmp_path / 'out.pdf'
+    _make_multipage_pdf(input_pdf, 3)
+
+    monkeypatch.setattr(backend_waraqa, 'ensure_available', lambda: None)
+    monkeypatch.setattr(
+        plugin,
+        '_load_waraqa_backend',
+        lambda opts: FakeWaraqaBackend(empty_page()),
+    )
+    monkeypatch.setattr(
+        plugin,
+        '_read_full_nuqta',
+        lambda input_file, opts: nuqta_result(''),
+    )
+    monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
+    monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.05)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(plugin.EmptyPageError) as exc_info:
+            ocrmypdf.ocr(
+                input_pdf,
+                output_pdf,
+                ocr_engine='nuqta',
+                nuqta_mode='auto',
+                language=['ara'],
+                output_type='pdf',
+                jobs=1,
+                progress_bar=False,
+            )
+
+    message = str(exc_info.value)
+    assert 'all 3 pages' in message
+    assert 'engine: nuqta=3' in message
+    assert 'no Arabic on the page' in message
+    assert 'engine returned nothing' in message
+    assert 'refusing to write an empty PDF' in message
+    assert not output_pdf.exists()
+    empty_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.name == 'ocrmypdf_nuqta'
+        and 'produced no text' in record.getMessage()
+    ]
+    assert empty_warnings == []
+
+
+def test_auto_empty_warqa_then_nuqta_success_keeps_empty_counter_zero(
+    tmp_path, monkeypatch
+):
+    image_path = tmp_path / 'page.png'
+    page_image(image_path)
+    monkeypatch.setattr(
+        plugin, '_load_waraqa_backend', lambda opts: FakeWaraqaBackend(empty_page())
+    )
+    monkeypatch.setattr(
+        plugin, '_read_full_nuqta', lambda input_file, opts: nuqta_result('نص ناجح')
+    )
+    monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
+    monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.08)
+
+    opts = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto'))
+    plugin.NuqtaOcrEngine.generate_hocr(
+        image_path, tmp_path / 'page.hocr', tmp_path / 'page.txt', opts
+    )
+    assert plugin._RUN_STATS.pages == 1
+    assert plugin._RUN_STATS.escalated == 1
+    assert plugin._EMPTY_PAGES == 0
+    assert plugin._EMPTY_ENGINES == {}
+
+
+def test_reset_runs_before_validate_preserving_expected_pages(
+    tmp_path, monkeypatch
+):
+    input_pdf = tmp_path / 'two.pdf'
+    output_pdf = tmp_path / 'out.pdf'
+    _make_multipage_pdf(input_pdf, 2)
+
+    seen_in_generate: list[int | None] = []
+    reset_calls: list[int] = []
+    orig_reset = plugin._reset_run_state
+    orig_generate = plugin._generate_hocr_fast
+
+    def tracked_reset():
+        reset_calls.append(1)
+        return orig_reset()
+
+    def tracked_fast(inp, out_hocr, out_text, opts):
+        seen_in_generate.append(plugin._EXPECTED_PAGES)
+        return orig_generate(inp, out_hocr, out_text, opts)
+
+    monkeypatch.setattr(plugin, '_reset_run_state', tracked_reset)
+    monkeypatch.setattr(plugin, '_generate_hocr_fast', tracked_fast)
+    monkeypatch.setattr(backend_waraqa, 'ensure_available', lambda: None)
+    monkeypatch.setattr(
+        plugin, '_load_waraqa_backend', lambda opts: FakeWaraqaBackend(normal_page())
+    )
+    monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
+    monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.05)
+
+    exit_code = ocrmypdf.ocr(
+        input_pdf,
+        output_pdf,
+        ocr_engine='nuqta',
+        nuqta_mode='fast',
+        language=['ara'],
+        output_type='pdf',
+        jobs=1,
+        progress_bar=False,
+    )
+    assert exit_code == ocrmypdf.ExitCode.ok
+    assert len(reset_calls) == 1
+    assert seen_in_generate == [2, 2]
+    assert plugin._EXPECTED_PAGES == 2
+
+
+def test_fast_mode_partial_empty_reports_waraqa_engine_name(
+    tmp_path, monkeypatch, caplog
+):
+    input_pdf = tmp_path / 'fast_partial.pdf'
+    output_pdf = tmp_path / 'out.pdf'
+    _make_multipage_pdf(input_pdf, 2)
+
+    page_map = {
+        '000001_ocr.png': normal_page(),
+        '000002_ocr.png': empty_page(),
+    }
+    monkeypatch.setattr(backend_waraqa, 'ensure_available', lambda: None)
+    monkeypatch.setattr(
+        plugin,
+        '_load_waraqa_backend',
+        lambda opts: FakeWaraqaBackend(lambda path: page_map[Path(path).name]),
+    )
+    monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.05)
+
+    with caplog.at_level(logging.WARNING):
+        exit_code = ocrmypdf.ocr(
+            input_pdf,
+            output_pdf,
+            ocr_engine='nuqta',
+            nuqta_mode='fast',
+            language=['ara'],
+            output_type='pdf',
+            jobs=1,
+            progress_bar=False,
+        )
+
+    assert exit_code == ocrmypdf.ExitCode.ok
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and record.name == 'ocrmypdf_nuqta'
+    ]
+    assert len(warnings) == 1
+    assert '1 of 2 pages' in warnings[0]
+    assert 'engine: waraqa=1' in warnings[0]

@@ -170,3 +170,118 @@ def test_hf_offline_env_set_only_when_models_are_cached(monkeypatch, tmp_path):
     incomplete_env = backend._subprocess_env()
     assert 'HF_HUB_OFFLINE' not in incomplete_env
     assert 'HF_HUB_DISABLE_TELEMETRY' not in incomplete_env
+
+
+def test_inprocess_fallback_when_custom_command_or_unimportable(
+    fake_waraqa, monkeypatch
+):
+    script, _image = fake_waraqa
+    assert WaraqaBackend(command=[sys.executable, str(script)])._use_inprocess() is False
+    monkeypatch.setitem(sys.modules, 'waraqa', None)
+    assert backend_waraqa._inprocess_available() is False
+    assert WaraqaBackend()._use_inprocess() is False
+
+
+def test_inprocess_matches_subprocess_text_layer_byte_for_byte():
+    import os
+
+    from ocrmypdf_nuqta.words import build_hocr
+
+    fixture = Path('/home/dev911/ocr-bench/data/book/page_23.png')
+    if not fixture.is_file() or not backend_waraqa._models_cached(os.environ):
+        pytest.skip('Requires cached Waraqa models and book/page_23.png fixture')
+
+    inproc_backend = WaraqaBackend()
+    sub_backend = WaraqaBackend(
+        command=[sys.executable, '-c', backend_waraqa._WARAQA_THREADED_CLI]
+    )
+    assert inproc_backend._use_inprocess() is True
+    assert sub_backend._use_inprocess() is False
+
+    inproc_page = inproc_backend.read_page(fixture)
+    sub_page = sub_backend.read_page(fixture)
+
+    assert inproc_page.text.encode('utf-8') == sub_page.text.encode('utf-8')
+    assert inproc_page.lines == sub_page.lines
+    assert inproc_page.table_scores == sub_page.table_scores
+    assert (
+        inproc_page.width,
+        inproc_page.height,
+        inproc_page.dpi,
+        inproc_page.raw_line_count,
+    ) == (
+        sub_page.width,
+        sub_page.height,
+        sub_page.dpi,
+        sub_page.raw_line_count,
+    )
+
+    inproc_hocr = build_hocr(
+        backend_waraqa.WaraqaResult(pages=[inproc_page]),
+        lang='ara',
+        dpi=inproc_page.dpi,
+        title=fixture.name,
+        ocr_system='parity-test',
+        default_engine='waraqa',
+    ).encode('utf-8')
+    sub_hocr = build_hocr(
+        backend_waraqa.WaraqaResult(pages=[sub_page]),
+        lang='ara',
+        dpi=sub_page.dpi,
+        title=fixture.name,
+        ocr_system='parity-test',
+        default_engine='waraqa',
+    ).encode('utf-8')
+    assert inproc_hocr == sub_hocr
+
+
+def test_inprocess_disables_arena_and_releases_between_runs(tmp_path):
+    import os
+
+    import ocrmypdf
+
+    fixture = Path('/home/dev911/ocr-bench/data/book/page_23.png')
+    if not fixture.is_file() or not backend_waraqa._models_cached(os.environ):
+        pytest.skip('Requires cached Waraqa models and book/page_23.png fixture')
+
+    models = backend_waraqa._get_inprocess_models()
+    for name in ('reader', 'lines', 'layout', 'couplets', 'english', 'tables'):
+        obj = getattr(models, name)
+        sess = (
+            getattr(obj, 'session', None)
+            or getattr(obj, '_session', None)
+            or getattr(obj, 'sess', None)
+        )
+        opts = sess.get_session_options()
+        assert opts.enable_cpu_mem_arena is False
+        assert opts.intra_op_num_threads == 4
+    del models
+
+    out1 = tmp_path / 'run1.pdf'
+    out2 = tmp_path / 'run2.pdf'
+    rc1 = ocrmypdf.ocr(
+        fixture,
+        out1,
+        ocr_engine='nuqta',
+        nuqta_mode='auto',
+        language=['ara'],
+        output_type='pdf',
+        jobs=1,
+        progress_bar=False,
+    )
+    assert rc1 == ocrmypdf.ExitCode.ok
+    assert backend_waraqa._INPROCESS_MODELS is None
+
+    rc2 = ocrmypdf.ocr(
+        fixture,
+        out2,
+        ocr_engine='nuqta',
+        nuqta_mode='auto',
+        language=['ara'],
+        output_type='pdf',
+        jobs=1,
+        progress_bar=False,
+    )
+    assert rc2 == ocrmypdf.ExitCode.ok
+    assert backend_waraqa._INPROCESS_MODELS is None
+    assert out1.is_file() and out2.is_file()
