@@ -625,3 +625,37 @@ def test_fast_mode_partial_empty_reports_waraqa_engine_name(
     assert len(warnings) == 1
     assert '1 of 2 pages' in warnings[0]
     assert 'engine: waraqa=1' in warnings[0]
+
+
+def test_auto_escalation_backend_load_failure_is_counted_with_reason(
+    tmp_path, monkeypatch, capsys
+):
+    image_path = tmp_path / 'table.png'
+    page_image(image_path)
+    monkeypatch.setattr(
+        plugin, '_load_waraqa_backend', lambda opts: FakeWaraqaBackend(table_page())
+    )
+    monkeypatch.setattr(
+        plugin,
+        '_load_ocr',
+        lambda opts: (_ for _ in ()).throw(
+            MissingDependencyError('missing llama-mtmd-cli')
+        ),
+    )
+    monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
+    monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.05)
+
+    opts = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto'))
+    with pytest.raises(MissingDependencyError, match='missing llama-mtmd-cli'):
+        plugin.NuqtaOcrEngine.generate_hocr(
+            image_path, tmp_path / 'table.hocr', tmp_path / 'table.txt', opts
+        )
+
+    summary = last_summary(capsys.readouterr().err)
+    assert summary == (
+        'nuqta routing summary: pages=1 fast=0 escalated=1 errors=1 '
+        'reasons=escalation_failed(MissingDependencyError):1,table_detected:1'
+    )
+    assert plugin._RUN_STATS.pages == 1
+    assert plugin._RUN_STATS.escalated == 1
+    assert plugin._RUN_STATS.errors == 1

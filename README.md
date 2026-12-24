@@ -27,7 +27,7 @@ is re-read in full by Nuqta. Lines are never mixed between engines.
 
 | Item | Status |
 | --- | --- |
-| Maturity | Alpha (`0.1.1`) on [PyPI](https://pypi.org/project/ocrmypdf-nuqta/) |
+| Maturity | Alpha (`0.2.0`) — see [CHANGELOG.md](CHANGELOG.md) |
 | Scope | Single-column Arabic pages, one worker (`--jobs 1`) |
 | OCRmyPDF | `ocrmypdf>=17.13,<18` (`fpdf2` renderer; `--pdf-renderer sandwich` unsupported) |
 | Nuqta | `nuqta-ocr>=0.4.0,<0.5` (CPU llama.cpp fallback or PyTorch/vLLM) |
@@ -222,23 +222,58 @@ shortfalls and hands the whole page to Nuqta.
 
 ## Install
 
-```bash
-# CPU: Warqa fast path plus llama.cpp Nuqta fallback
-pip install "ocrmypdf-nuqta[llamacpp]"
-ocrmypdf-nuqta download-model
+Choose the install that matches your hardware and the pages you process:
 
-# CUDA GPU: Warqa fast path plus Transformers Nuqta fallback
-pip install "ocrmypdf-nuqta[torch]"
+- **Base install (Warqa fast path on CPU, no PyTorch):**
 
-# From a checkout for development and tests
-pip install -e ".[dev,llamacpp]"
-```
+  ```bash
+  pip install ocrmypdf-nuqta
+  ```
 
-For vLLM instead of Transformers:
+  Installs Warqa (`waraqa==0.1.2`, ONNX Runtime on CPU) and `ocrmypdf-nuqta`.
+  This is enough for `--nuqta-mode fast` and for clean single-column Arabic
+  pages in the default `auto` mode. Any page that escalates to Nuqta (tables,
+  empty inked pages, low text volume, line-count shortfalls) requires one of
+  the Nuqta backends below.
 
-```bash
-pip install "ocrmypdf-nuqta[vllm]"
-```
+- **CPU Nuqta fallback (`llama.cpp`, no PyTorch):**
+
+  Download the Nuqta `Q4_K_M` GGUF and `mmproj` files (~765 MB, verified by
+  size and SHA-256) once:
+
+  ```bash
+  ocrmypdf-nuqta download-model
+  ```
+
+  You also need **one** `llama.cpp` runtime:
+  1. **Preferred:** put a prebuilt `llama-mtmd-cli` binary on `PATH` (no C++
+     compiler required, and only the base `pip install ocrmypdf-nuqta` is
+     needed).
+  2. **Python fallback:** install the `[llamacpp]` extra (builds or installs
+     `llama-cpp-python>=0.3.38`, used when `llama-mtmd-cli` is not on `PATH`):
+
+     ```bash
+     pip install "ocrmypdf-nuqta[llamacpp]"
+     ```
+
+- **CUDA GPU (`transformers` or `vllm`) — when `[torch]` / `[vllm]` is needed:**
+
+  Install `[torch]` (or `[vllm]`) when running Nuqta on an NVIDIA CUDA GPU,
+  when using `--nuqta-fallback-model` or `--nuqta-number-check-model` (neither
+  flag is supported on CPU `llama.cpp`), or when you want full-precision
+  `bfloat16`/`float16` weights instead of the 4-bit `Q4_K_M` GGUF:
+
+  ```bash
+  pip install "ocrmypdf-nuqta[torch]"
+  # or, for vLLM instead of Transformers:
+  pip install "ocrmypdf-nuqta[vllm]"
+  ```
+
+- **From a local checkout for development and tests:**
+
+  ```bash
+  pip install -e ".[dev]"
+  ```
 
 The base install does not install `llama-cpp-python`, PyTorch or vLLM.
 
@@ -331,12 +366,14 @@ Nuqta OCR:
   --nuqta-max-new-tokens NUQTA_MAX_NEW_TOKENS
                         Token budget per line (default: 1024)
   --nuqta-min-dpi DPI   minimum raster DPI floor applied via OCRmyPDF
-                        --oversample; explicit non-zero --oversample wins, and
-                        0 leaves the choice to OCRmyPDF (default: 400). Note:
-                        OCRmyPDF always puts "oversample" in model_fields_set,
-                        so explicit --oversample 0 cannot be distinguished from
-                        an omitted flag and will be raised to --nuqta-min-dpi;
-                        use --nuqta-min-dpi 0 to disable.
+                        --oversample; opt-in (default: 0 leaves the choice to
+                        OCRmyPDF). Try 400 when pages escalate to Nuqta;
+                        explicit non-zero --oversample wins. Note: OCRmyPDF
+                        always puts "oversample" in model_fields_set, so when
+                        --nuqta-min-dpi is non-zero, explicit --oversample 0
+                        cannot be distinguished from an omitted flag and will
+                        be raised to --nuqta-min-dpi; use --nuqta-min-dpi 0 to
+                        disable.
   --nuqta-fallback-model NUQTA_FALLBACK_MODEL
                         optional Nuqta model (0.8B, 4B, nuqta-0.8b, nuqta-4b,
                         hub id or local path) to re-read lines that loop,
@@ -366,19 +403,29 @@ model instance is loaded per process.
 
 At the 200 DPI many scans carry, a 10–11 pt Arabic line is only ~28 px tall,
 so Warqa has to interpolate it up to its 64 px line height and Nuqta sees a
-thin crop. By default the plugin raises OCRmyPDF's `--oversample` floor to
-`400` DPI (`--nuqta-min-dpi 400`) to feed both engines more real pixels.
-**Because 400 DPI roughly quadruples the raster pixel count compared to 200 DPI,
-output PDFs are larger and runs are slower for every existing user** unless
-overridden. Pass an explicit non-zero `--oversample` to override the floor.
-Because OCRmyPDF always puts `"oversample"` in `model_fields_set`, the plugin
-cannot distinguish an explicit `--oversample 0` from an omitted flag and will
-still raise it to `--nuqta-min-dpi`; pass `--nuqta-min-dpi 0` as the escape
-hatch to leave raster DPI to OCRmyPDF. Higher DPI sharpens small glyphs and
-diacritics, at the cost of larger page rasters, slower segmentation, and more
-image tokens; on the CPU `llama.cpp` backend, `--nuqta-image-max-tokens` caps
-each crop's image tokens (downscaling any crop that exceeds it) and shares the
-`-c 8192` context window with the prompt and generated output.
+thin crop. `--nuqta-min-dpi` lets you raise OCRmyPDF's `--oversample` floor
+opt-in, and **defaults to `0`** (leave raster DPI to OCRmyPDF).
+
+That default is **measured on real Arabic documents, not theoretical**: in
+baseline-vs-400 DPI benchmarks on 200 DPI scans (AMD Ryzen 5 2400G, Warqa
+path), raising the raster to 400 DPI quadrupled intermediate pixel counts,
+made the Warqa path **22–26% slower** on 3 of 4 rasterized documents, left
+dense vocalized book accuracy unchanged (`3.24%` CER / `14.07%` WER), nudged
+clean book pages only slightly (`8.73% → 8.35%` CER), and **degraded**
+accuracy on both complex layouts — tables (`65.49% → 70.57%` CER, `+5.08 pp`)
+and numbers/dates (`29.51% → 33.93%` CER, `+4.42 pp`, turning `[QT-2026-101]`
+into `[101-2026-01]` and `(NFC)` into `(NFQ)`). Pure digital vector PDFs were
+unaffected because OCRmyPDF already uses `VECTOR_PAGE_DPI = 400`.
+
+Pass `--nuqta-min-dpi 400` when pages escalate to Nuqta and you want to test
+sharper crops. When `--nuqta-min-dpi` is non-zero, an explicit non-zero
+`--oversample` still wins; because OCRmyPDF always puts `"oversample"` in
+`model_fields_set`, an explicit `--oversample 0` cannot be distinguished from
+an omitted flag and will still be raised to `--nuqta-min-dpi`, so use
+`--nuqta-min-dpi 0` as the actual escape hatch. On the CPU `llama.cpp`
+backend, `--nuqta-image-max-tokens` caps each crop's image tokens (downscaling
+any crop that exceeds it) and shares the `-c 8192` context window with the
+prompt and generated output.
 
 `--nuqta-fallback-model` and `--nuqta-number-check-model` are off by default
 and apply only to `auto`/`accurate` mode on the `transformers` and `vllm`

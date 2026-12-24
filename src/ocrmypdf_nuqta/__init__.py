@@ -42,9 +42,9 @@ from .words import build_hocr, set_ocr_system
 
 log = logging.getLogger(__name__)
 
-__version__ = '0.1.1'
+__version__ = '0.2.0'
 DEFAULT_MODEL = 'nuqta-0.8b'
-DEFAULT_MIN_DPI = 400
+DEFAULT_MIN_DPI = 0
 
 MODEL_ALIASES: dict[str, str] = {
     '0.8b': 'nuqta-0.8b',
@@ -330,8 +330,8 @@ def add_options(parser: ArgumentParser) -> None:
         metavar='DPI',
         help=(
             'minimum raster DPI floor applied via OCRmyPDF --oversample; '
-            'explicit non-zero --oversample wins, and 0 leaves the choice to OCRmyPDF '
-            f'(default: {DEFAULT_MIN_DPI})'
+            'opt-in (default: 0 leaves the choice to OCRmyPDF). Try 400 when '
+            'pages escalate to Nuqta; explicit non-zero --oversample wins'
         ),
     )
     group.add_argument(
@@ -1008,7 +1008,27 @@ def _escalate_page_to_nuqta(
 ) -> None:
     reasons = [escalation.reason for escalation in escalations]
     model_started = _profile_now()
-    result = _read_full_nuqta(input_file, options)
+    try:
+        result = _read_full_nuqta(input_file, options)
+    except Exception as exc:
+        _profile_record(
+            'model_invocation',
+            model_started,
+            page=Path(input_file).name,
+            route='escalated',
+            engine='nuqta',
+            reasons=reasons,
+            error=type(exc).__name__,
+        )
+        failure_reason = f'escalation_failed({type(exc).__name__})'
+        _record_page(
+            input_file,
+            'nuqta',
+            [*escalations, routing.Escalation(failure_reason, str(exc))],
+            error=True,
+        )
+        _print_summary()
+        raise
     _profile_record(
         'model_invocation',
         model_started,
@@ -1220,6 +1240,7 @@ class NuqtaOcrEngine(OcrEngine):
     @staticmethod
     def generate_hocr(input_file: Path, output_hocr: Path, output_text: Path, options) -> None:
         ns = _ns(options)
+        pages_before = _RUN_STATS.pages
         try:
             if ns.mode == 'fast':
                 _generate_hocr_fast(input_file, output_hocr, output_text, options)
@@ -1228,8 +1249,9 @@ class NuqtaOcrEngine(OcrEngine):
             else:
                 _generate_hocr_auto(input_file, output_hocr, output_text, options)
         except Exception:
-            _RUN_STATS.errors += 1
-            _print_summary()
+            if _RUN_STATS.pages == pages_before:
+                _RUN_STATS.errors += 1
+                _print_summary()
             raise
         if _EXPECTED_PAGES is not None and _RUN_STATS.pages >= _EXPECTED_PAGES:
             try:

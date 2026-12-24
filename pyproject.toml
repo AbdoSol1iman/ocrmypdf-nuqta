@@ -1,6 +1,6 @@
 [project]
 name = "ocrmypdf-nuqta"
-version = "0.1.1"
+version = "0.2.0"
 description = "OCRmyPDF engine plugin: Warqa fast page OCR with Nuqta Arabic fallback and word-level hOCR"
 readme = "README.md"
 license = "Apache-2.0"
@@ -56,6 +56,7 @@ packages = ["src/ocrmypdf_nuqta"]
 only-include = [
   "src/ocrmypdf_nuqta",
   "tests",
+  "CHANGELOG.md",
   "README.md",
   "LICENSE",
   "pyproject.toml",

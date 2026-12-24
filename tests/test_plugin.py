@@ -578,7 +578,7 @@ def test_load_ocr_passes_resolved_dtype(monkeypatch):
 
 def test_new_defaults_cli_flags_and_image_max_tokens_help():
     defaults = plugin.NuqtaOptions()
-    assert defaults.min_dpi == 400
+    assert defaults.min_dpi == 0
     assert defaults.fallback_model is None
     assert defaults.number_check_model is None
 
@@ -632,22 +632,22 @@ def test_check_options_oversample_floor_override_and_disable():
     plugin.check_options(tess_opts)
     assert tess_opts.oversample == 0
 
-    # Default Nuqta raises oversample to 400 DPI.
+    # Default Nuqta min_dpi is 0 (opt-in) and leaves oversample to OCRmyPDF.
     default_opts, _ = get_options_and_plugins(['--nuqta', 'in.pdf', 'out.pdf'])
-    assert default_opts.nuqta.min_dpi == 400
+    assert default_opts.nuqta.min_dpi == 0
     plugin.check_options(default_opts)
-    assert default_opts.oversample == 400
+    assert default_opts.oversample == 0
 
-    # Explicit --nuqta-min-dpi changes the floor.
+    # Explicit --nuqta-min-dpi raises the oversample floor.
     custom_opts, _ = get_options_and_plugins(
-        ['--nuqta', '--nuqta-min-dpi', '600', 'in.pdf', 'out.pdf']
+        ['--nuqta', '--nuqta-min-dpi', '400', 'in.pdf', 'out.pdf']
     )
     plugin.check_options(custom_opts)
-    assert custom_opts.oversample == 600
+    assert custom_opts.oversample == 400
 
-    # Explicit --oversample wins even when lower than --nuqta-min-dpi.
+    # Explicit non-zero --oversample wins even when lower than --nuqta-min-dpi.
     explicit_opts, _ = get_options_and_plugins(
-        ['--nuqta', '--oversample', '250', 'in.pdf', 'out.pdf']
+        ['--nuqta', '--nuqta-min-dpi', '400', '--oversample', '250', 'in.pdf', 'out.pdf']
     )
     plugin.check_options(explicit_opts)
     assert explicit_opts.oversample == 250
