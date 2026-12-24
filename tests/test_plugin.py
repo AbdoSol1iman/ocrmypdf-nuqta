@@ -571,3 +571,300 @@ def test_load_ocr_passes_resolved_dtype(monkeypatch):
     plugin._load_ocr(opts)
     assert seen['dtype'] == 'float16'      # bf16 not supported -> float16
     assert seen['device_map'] == 'cuda:0'
+
+
+# --- Change 1 & Change 2: min_dpi oversample floor and safety-net models ---
+
+
+def test_new_defaults_cli_flags_and_image_max_tokens_help():
+    defaults = plugin.NuqtaOptions()
+    assert defaults.min_dpi == 400
+    assert defaults.fallback_model is None
+    assert defaults.number_check_model is None
+
+    assert plugin.NuqtaOptions(fallback_model='4B').fallback_model == 'nuqta-4b'
+    assert plugin.NuqtaOptions(number_check_model='0.8B').number_check_model == 'nuqta-0.8b'
+    with pytest.raises(ValidationError):
+        plugin.NuqtaOptions(fallback_model='   ')
+    with pytest.raises(ValidationError):
+        plugin.NuqtaOptions(number_check_model='   ')
+
+    opts, pm = get_options_and_plugins(
+        [
+            '--nuqta-min-dpi',
+            '600',
+            '--nuqta-fallback-model',
+            '4B',
+            '--nuqta-number-check-model',
+            'nuqta-4b',
+            'in.pdf',
+            'out.pdf',
+        ]
+    )
+    assert isinstance(pm.get_ocr_engine(options=opts), plugin.NuqtaOcrEngine)
+    assert opts.nuqta.min_dpi == 600
+    assert opts.nuqta.fallback_model == 'nuqta-4b'
+    assert opts.nuqta.number_check_model == 'nuqta-4b'
+
+    parser = get_parser()
+    pm.add_options(parser=parser)
+    help_text = next(
+        action.help
+        for action in parser._actions
+        if action.dest == 'nuqta_image_max_tokens'
+    )
+    assert 'downscales' in help_text
+    assert '-c 8192' in help_text
+
+    # Each new flag alone opts into Nuqta.
+    for argv in (
+        ['--nuqta-min-dpi', '300', 'in.pdf', 'out.pdf'],
+        ['--nuqta-fallback-model', '4B', 'in.pdf', 'out.pdf'],
+        ['--nuqta-number-check-model', '4B', 'in.pdf', 'out.pdf'],
+    ):
+        flag_opts, flag_pm = get_options_and_plugins(argv)
+        assert isinstance(flag_pm.get_ocr_engine(options=flag_opts), plugin.NuqtaOcrEngine)
+
+
+def test_check_options_oversample_floor_override_and_disable():
+    # Default Tesseract path leaves oversample untouched.
+    tess_opts, _ = get_options_and_plugins(['in.pdf', 'out.pdf'])
+    plugin.check_options(tess_opts)
+    assert tess_opts.oversample == 0
+
+    # Default Nuqta raises oversample to 400 DPI.
+    default_opts, _ = get_options_and_plugins(['--nuqta', 'in.pdf', 'out.pdf'])
+    assert default_opts.nuqta.min_dpi == 400
+    plugin.check_options(default_opts)
+    assert default_opts.oversample == 400
+
+    # Explicit --nuqta-min-dpi changes the floor.
+    custom_opts, _ = get_options_and_plugins(
+        ['--nuqta', '--nuqta-min-dpi', '600', 'in.pdf', 'out.pdf']
+    )
+    plugin.check_options(custom_opts)
+    assert custom_opts.oversample == 600
+
+    # Explicit --oversample wins even when lower than --nuqta-min-dpi.
+    explicit_opts, _ = get_options_and_plugins(
+        ['--nuqta', '--oversample', '250', 'in.pdf', 'out.pdf']
+    )
+    plugin.check_options(explicit_opts)
+    assert explicit_opts.oversample == 250
+
+    # --nuqta-min-dpi 0 leaves oversample to OCRmyPDF.
+    disabled_opts, _ = get_options_and_plugins(
+        ['--nuqta', '--nuqta-min-dpi', '0', 'in.pdf', 'out.pdf']
+    )
+    plugin.check_options(disabled_opts)
+    assert disabled_opts.oversample == 0
+
+
+def test_load_ocr_passes_safety_net_models_and_keeps_cache_keys_distinct(monkeypatch):
+    import nuqta
+
+    cuda = _FakeCuda(available=True, bf16=True)
+    monkeypatch.setitem(sys.modules, 'torch', _FakeTorch(cuda))
+    calls = []
+
+    class FakeOCR:
+        def __init__(self, model, backend='transformers', **kwargs):
+            calls.append((model, backend, kwargs))
+
+    monkeypatch.setattr(nuqta, 'OCR', FakeOCR)
+
+    opts_plain = SimpleNamespace(
+        nuqta=plugin.NuqtaOptions(device='cuda', backend='transformers')
+    )
+    opts_both = SimpleNamespace(
+        nuqta=plugin.NuqtaOptions(
+            device='cuda',
+            backend='transformers',
+            fallback_model='4B',
+            number_check_model='nuqta-4b',
+        )
+    )
+    first = plugin._get_model(opts_plain)
+    second = plugin._get_model(opts_both)
+    assert first is not second
+    assert len(calls) == 2
+    assert 'fallback_model' not in calls[0][2]
+    assert 'number_check_model' not in calls[0][2]
+    assert calls[1][2]['fallback_model'] == 'nuqta-4b'
+    assert calls[1][2]['number_check_model'] == 'nuqta-4b'
+
+
+def test_defer_number_checker_avoids_loading_on_clean_pages(monkeypatch):
+    import nuqta
+
+    cuda = _FakeCuda(available=True, bf16=True)
+    monkeypatch.setitem(sys.modules, 'torch', _FakeTorch(cuda))
+    checker_loads = []
+
+    class LazyBugOCR:
+        def __init__(self, model, backend='transformers', **kwargs):
+            self._checker = kwargs.get('number_check_model')
+
+        @property
+        def number_checker(self):
+            checker_loads.append(self._checker)
+            return object()
+
+        def _check_numbers(self, images, pages, prompt, max_new_tokens):
+            # Matches nuqta-ocr 0.4.0: accesses number_checker before checking todo.
+            _ = self.number_checker
+
+    monkeypatch.setattr(nuqta, 'OCR', LazyBugOCR)
+    opts = SimpleNamespace(
+        nuqta=plugin.NuqtaOptions(
+            device='cuda',
+            backend='transformers',
+            number_check_model='nuqta-4b',
+        )
+    )
+    ocr = plugin._load_ocr(opts)
+
+    ocr._check_numbers([None], [Page(text='نص عربي بلا أرقام')], 'p', 64)
+    assert checker_loads == []
+
+    ocr._check_numbers([None], [Page(text='سنة 2024', failed=True)], 'p', 64)
+    assert checker_loads == []
+
+    ocr._check_numbers([None], [Page(text='سنة 2024')], 'p', 64)
+    assert checker_loads == ['nuqta-4b']
+
+
+def test_defer_number_checker_skips_unexpected_signature(monkeypatch, caplog):
+    import logging
+    import nuqta
+
+    cuda = _FakeCuda(available=True, bf16=True)
+    monkeypatch.setitem(sys.modules, 'torch', _FakeTorch(cuda))
+
+    class ChangedSignatureOCR:
+        def __init__(self, model, backend='transformers', **kwargs):
+            self._checker = kwargs.get('number_check_model')
+
+        def _check_numbers(self, images, pages):
+            return 'unchanged'
+
+    monkeypatch.setattr(nuqta, 'OCR', ChangedSignatureOCR)
+    opts = SimpleNamespace(
+        nuqta=plugin.NuqtaOptions(
+            device='cuda',
+            backend='transformers',
+            number_check_model='nuqta-4b',
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger='ocrmypdf_nuqta'):
+        ocr = plugin._load_ocr(opts)
+
+    assert ocr._check_numbers([None], []) == 'unchanged'
+    assert any(
+        'unexpected OCR._check_numbers signature' in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_fast_mode_warns_once_when_safety_net_models_are_set(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(plugin, '_SAFETY_NETS_WARNED', set())
+    monkeypatch.setattr(plugin.backend_waraqa, 'ensure_available', lambda: None)
+
+    opts = options(
+        nuqta=plugin.NuqtaOptions(
+            enabled=True,
+            mode='fast',
+            fallback_model='4B',
+            number_check_model='nuqta-4b',
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger='ocrmypdf_nuqta'):
+        plugin.check_options(opts)
+        plugin.check_options(opts)
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if 'not supported with --nuqta-mode fast' in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert '--nuqta-fallback-model' in warnings[0]
+    assert '--nuqta-number-check-model' in warnings[0]
+
+
+def test_llamacpp_warns_once_when_safety_net_models_are_set(monkeypatch, caplog):
+    import logging
+
+    from ocrmypdf_nuqta import backend_llamacpp
+
+    monkeypatch.setitem(sys.modules, 'torch', None)
+    monkeypatch.setattr(plugin, '_SAFETY_NETS_WARNED', set())
+    monkeypatch.setattr(backend_llamacpp, 'create_backend', lambda **kw: object())
+
+    opts = options(
+        nuqta=plugin.NuqtaOptions(
+            enabled=True,
+            backend='auto',
+            device='cpu',
+            fallback_model='4B',
+            number_check_model='nuqta-4b',
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger='ocrmypdf_nuqta'):
+        plugin.check_options(opts)
+        plugin._load_ocr(opts)
+        plugin._load_ocr(opts)
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if 'not supported by the CPU llama.cpp backend' in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert '--nuqta-fallback-model' in warnings[0]
+    assert '--nuqta-number-check-model' in warnings[0]
+
+
+def test_read_full_nuqta_logs_per_page_safety_net_flags(tmp_path, monkeypatch, caplog):
+    import logging
+
+    pytest.importorskip('cv2')
+    image_path = tmp_path / 'sample.png'
+    text_image(line_ys=(100, 200, 300), size=(600, 800)).save(image_path, dpi=(300, 300))
+
+    class DiagnosticNuqta:
+        def read_many(self, srcs, mode='as-written', max_new_tokens=1024):
+            pages = [
+                Page(text='سَطْرٌ عَادِيٌّ'),
+                Page(
+                    text='سَطْرٌ ثَانٍ 123',
+                    escalated=True,
+                    numbers_disagree=[('123', '128')],
+                ),
+                Page(text='سَطْرٌ ثَالِثٌ', failed=True),
+            ]
+            return [Result([pages[i]], mode) for i in range(len(srcs))]
+
+    monkeypatch.setattr(plugin, '_load_ocr', lambda opts: DiagnosticNuqta())
+    opts = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='accurate'))
+
+    with caplog.at_level(logging.WARNING, logger='ocrmypdf_nuqta'):
+        plugin._read_full_nuqta(image_path, opts)
+
+    messages = [r.getMessage() for r in caplog.records if r.name == 'ocrmypdf_nuqta']
+    assert any('sample.png' in m and '1 line(s) escalated' in m for m in messages)
+    assert any('sample.png' in m and '1 line(s) failed' in m for m in messages)
+    assert any(
+        'sample.png' in m and 'disagreed on 1 item(s)' in m and "'123' vs '128'" in m
+        for m in messages
+    )
+
+    # Clean page emits no warnings.
+    caplog.clear()
+    plugin._MODELS.clear()
+    monkeypatch.setattr(plugin, '_load_ocr', lambda opts: FakeNuqta())
+    with caplog.at_level(logging.WARNING, logger='ocrmypdf_nuqta'):
+        plugin._read_full_nuqta(image_path, opts)
+    assert [r for r in caplog.records if r.name == 'ocrmypdf_nuqta'] == []

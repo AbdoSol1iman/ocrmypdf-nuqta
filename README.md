@@ -9,7 +9,7 @@ Arabic OCR with fast/accurate page routing:
 
 - **Warqa** (`waraqa==0.1.2`, Apache-2.0, ONNX, no PyTorch) reads a whole page
   quickly. Its ~228 MB models download automatically on first use.
-- **Nuqta** (`nuqta-ocr>=0.4.0`) is the accurate whole-page fallback, with
+- **Nuqta** (`nuqta-ocr>=0.4.0,<0.5`) is the accurate whole-page fallback, with
   faithful *tashkeel* (diacritics) and word-level hOCR.
 
 Warqa is tried first in the default `auto` mode. A page that looks unreliable
@@ -30,7 +30,7 @@ is re-read in full by Nuqta. Lines are never mixed between engines.
 | Maturity | Alpha (`0.1.1`) on [PyPI](https://pypi.org/project/ocrmypdf-nuqta/) |
 | Scope | Single-column Arabic pages, one worker (`--jobs 1`) |
 | OCRmyPDF | `ocrmypdf>=17.13,<18` (`fpdf2` renderer; `--pdf-renderer sandwich` unsupported) |
-| Nuqta | `nuqta-ocr>=0.4.0` (CPU llama.cpp fallback or PyTorch/vLLM) |
+| Nuqta | `nuqta-ocr>=0.4.0,<0.5` (CPU llama.cpp fallback or PyTorch/vLLM) |
 | Warqa | `waraqa==0.1.2` (included in the base install) |
 | Python support | `>=3.11` |
 | Default OCR engine | Tesseract; select `--ocr-engine nuqta`, `--nuqta`, or `--nuqta-*` to use this plugin |
@@ -205,7 +205,7 @@ shortfalls and hands the whole page to Nuqta.
 - `waraqa==0.1.2` (installed by the base package). It uses ONNX Runtime on CPU
   and does **not** require PyTorch. Its ~228 MB models auto-download on first
   use.
-- Nuqta (`nuqta-ocr>=0.4.0`) for `auto` escalation or `accurate` mode.
+- Nuqta (`nuqta-ocr>=0.4.0,<0.5`) for `auto` escalation or `accurate` mode.
   - On a CUDA GPU: `[torch]` (or `[vllm]`) extra.
   - On a CPU-only machine: `[llamacpp]` extra and the Nuqta GGUF + mmproj
     files, or a prebuilt `llama-mtmd-cli` on `PATH`.
@@ -322,12 +322,34 @@ Nuqta OCR:
   --nuqta-llamacpp-mmproj NUQTA_LLAMACPP_MMPROJ
                         Explicit mmproj path for llama.cpp
   --nuqta-image-max-tokens NUQTA_IMAGE_MAX_TOKENS
-                        Maximum image tokens per line for llama.cpp
-                        (default: 4096)
+                        maximum image tokens per line crop for llama.cpp;
+                        llama.cpp downscales a crop that needs more tokens
+                        than this cap, and it counts against the -c 8192
+                        context (default: 4096)
   --nuqta-threads NUQTA_THREADS
                         CPU threads for llama.cpp (default: physical core count)
   --nuqta-max-new-tokens NUQTA_MAX_NEW_TOKENS
                         Token budget per line (default: 1024)
+  --nuqta-min-dpi DPI   minimum raster DPI floor applied via OCRmyPDF
+                        --oversample; explicit non-zero --oversample wins, and
+                        0 leaves the choice to OCRmyPDF (default: 400). Note:
+                        OCRmyPDF always puts "oversample" in model_fields_set,
+                        so explicit --oversample 0 cannot be distinguished from
+                        an omitted flag and will be raised to --nuqta-min-dpi;
+                        use --nuqta-min-dpi 0 to disable.
+  --nuqta-fallback-model NUQTA_FALLBACK_MODEL
+                        optional Nuqta model (0.8B, 4B, nuqta-0.8b, nuqta-4b,
+                        hub id or local path) to re-read lines that loop,
+                        count, or come back empty on an inked crop
+                        (auto/accurate with transformers/vLLM only; loaded
+                        lazily; ignored with a warning in fast mode and on
+                        CPU llama.cpp)
+  --nuqta-number-check-model NUQTA_NUMBER_CHECK_MODEL
+                        optional Nuqta model (0.8B, 4B, nuqta-0.8b, nuqta-4b,
+                        hub id or local path) to re-read lines containing
+                        numbers and log disagreements (auto/accurate with
+                        transformers/vLLM only; loaded lazily; ignored with a
+                        warning in fast mode and on CPU llama.cpp)
   --nuqta-text-layer {as-written,bare}
                         Script written into the invisible text layer
   --nuqta-line-hocr     Emit one ocrx_word per line instead of word boxes
@@ -339,6 +361,32 @@ Nuqta OCR:
 
 The plugin forces `--jobs 1` when the Nuqta plugin is selected so only one
 model instance is loaded per process.
+
+### Resolution trade-off
+
+At the 200 DPI many scans carry, a 10–11 pt Arabic line is only ~28 px tall,
+so Warqa has to interpolate it up to its 64 px line height and Nuqta sees a
+thin crop. By default the plugin raises OCRmyPDF's `--oversample` floor to
+`400` DPI (`--nuqta-min-dpi 400`) to feed both engines more real pixels.
+**Because 400 DPI roughly quadruples the raster pixel count compared to 200 DPI,
+output PDFs are larger and runs are slower for every existing user** unless
+overridden. Pass an explicit non-zero `--oversample` to override the floor.
+Because OCRmyPDF always puts `"oversample"` in `model_fields_set`, the plugin
+cannot distinguish an explicit `--oversample 0` from an omitted flag and will
+still raise it to `--nuqta-min-dpi`; pass `--nuqta-min-dpi 0` as the escape
+hatch to leave raster DPI to OCRmyPDF. Higher DPI sharpens small glyphs and
+diacritics, at the cost of larger page rasters, slower segmentation, and more
+image tokens; on the CPU `llama.cpp` backend, `--nuqta-image-max-tokens` caps
+each crop's image tokens (downscaling any crop that exceeds it) and shares the
+`-c 8192` context window with the prompt and generated output.
+
+`--nuqta-fallback-model` and `--nuqta-number-check-model` are off by default
+and apply only to `auto`/`accurate` mode on the `transformers` and `vllm`
+backends; both load lazily so clean pages never pay for them, and per-page
+`escalated`, `failed`, and `numbers_disagree` counts are logged at `WARNING`
+level. In `--nuqta-mode fast` (Warqa only) or on the CPU `llama.cpp` backend
+(which builds no `nuqta.OCR`), setting either flag logs a warning once and
+ignores it.
 
 ### Downloading models manually
 

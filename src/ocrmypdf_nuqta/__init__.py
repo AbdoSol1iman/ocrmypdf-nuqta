@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import inspect
 import logging
 import sys
 import threading
@@ -43,6 +44,7 @@ log = logging.getLogger(__name__)
 
 __version__ = '0.1.1'
 DEFAULT_MODEL = 'nuqta-0.8b'
+DEFAULT_MIN_DPI = 400
 
 MODEL_ALIASES: dict[str, str] = {
     '0.8b': 'nuqta-0.8b',
@@ -64,6 +66,7 @@ _EMPTY_ENGINES: Counter[str] = Counter()
 _EMPTY_REPORTED: bool = False
 _EXPECTED_PAGES: int | None = None
 _CPU_WARNED = False
+_SAFETY_NETS_WARNED: set[str] = set()
 
 
 class EmptyPageError(ExitCodeException, RuntimeError):
@@ -100,6 +103,30 @@ class NuqtaOptions(BaseModel):
     image_max_tokens: int = Field(default=4096, ge=64, le=32768)
     threads: int | None = Field(default=None, ge=1, le=256)
     max_new_tokens: int = Field(default=1024, ge=64, le=8192)
+    min_dpi: int = Field(
+        default=DEFAULT_MIN_DPI,
+        ge=0,
+        le=5000,
+        description=(
+            'Minimum raster DPI floor applied via OCRmyPDF --oversample; '
+            'explicit --oversample wins, and 0 leaves the choice to OCRmyPDF'
+        ),
+    )
+    fallback_model: str | None = Field(
+        default=None,
+        description=(
+            'Optional Nuqta model to re-read lines whose first reading loops, '
+            'repeats a counting sequence, or comes back empty on an inked crop '
+            '(transformers/vLLM only; loaded lazily)'
+        ),
+    )
+    number_check_model: str | None = Field(
+        default=None,
+        description=(
+            'Optional Nuqta model to re-read lines containing numbers and log '
+            'disagreements (transformers/vLLM only; loaded lazily)'
+        ),
+    )
     text_layer: Literal['as-written', 'bare'] | None = Field(default=None)
     line_hocr: bool = Field(default=False)
     mode: Literal['auto', 'fast', 'accurate'] = Field(
@@ -113,6 +140,16 @@ class NuqtaOptions(BaseModel):
     @field_validator('model')
     @classmethod
     def _normalize_model(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError('model must not be empty')
+        return MODEL_ALIASES.get(stripped.lower(), stripped)
+
+    @field_validator('fallback_model', 'number_check_model')
+    @classmethod
+    def _normalize_optional_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         stripped = value.strip()
         if not stripped:
             raise ValueError('model must not be empty')
@@ -153,6 +190,9 @@ _NUQTA_VALUE_ATTRS = (
     'nuqta_image_max_tokens',
     'nuqta_threads',
     'nuqta_max_new_tokens',
+    'nuqta_min_dpi',
+    'nuqta_fallback_model',
+    'nuqta_number_check_model',
     'nuqta_text_layer',
     'nuqta_mode',
 )
@@ -261,7 +301,12 @@ def add_options(parser: ArgumentParser) -> None:
         dest='nuqta_image_max_tokens',
         type=int,
         default=None,
-        help='maximum image tokens per line crop for llama.cpp (default: 4096)',
+        help=(
+            'maximum image tokens per line crop for llama.cpp; llama.cpp downscales '
+            'a crop that needs more tokens than this cap, and it counts against the '
+            f'-c {backend_llamacpp.DEFAULT_N_CTX} context '
+            f'(default: {backend_llamacpp.DEFAULT_IMAGE_MAX_TOKENS})'
+        ),
     )
     group.add_argument(
         '--nuqta-threads',
@@ -276,6 +321,38 @@ def add_options(parser: ArgumentParser) -> None:
         type=int,
         default=None,
         help='token budget per line (default: 1024)',
+    )
+    group.add_argument(
+        '--nuqta-min-dpi',
+        dest='nuqta_min_dpi',
+        type=int,
+        default=None,
+        metavar='DPI',
+        help=(
+            'minimum raster DPI floor applied via OCRmyPDF --oversample; '
+            'explicit non-zero --oversample wins, and 0 leaves the choice to OCRmyPDF '
+            f'(default: {DEFAULT_MIN_DPI})'
+        ),
+    )
+    group.add_argument(
+        '--nuqta-fallback-model',
+        dest='nuqta_fallback_model',
+        default=None,
+        help=(
+            'optional Nuqta model (0.8B, 4B, nuqta-0.8b, nuqta-4b, hub id or local path) '
+            'to re-read lines that loop, count, or come back empty on an inked crop '
+            '(auto/accurate with transformers/vLLM only; loaded lazily)'
+        ),
+    )
+    group.add_argument(
+        '--nuqta-number-check-model',
+        dest='nuqta_number_check_model',
+        default=None,
+        help=(
+            'optional Nuqta model (0.8B, 4B, nuqta-0.8b, nuqta-4b, hub id or local path) '
+            'to re-read lines containing numbers and log disagreements '
+            '(auto/accurate with transformers/vLLM only; loaded lazily)'
+        ),
     )
     group.add_argument(
         '--nuqta-text-layer',
@@ -365,8 +442,19 @@ def check_options(options) -> None:
     mode = ns.mode
     _reset_run_state()
 
+    if ns.min_dpi > 0 and not getattr(options, 'oversample', 0):
+        log.info(
+            'Nuqta: setting OCRmyPDF --oversample floor to %d DPI '
+            '(pass --oversample to override or --nuqta-min-dpi 0 to disable)',
+            ns.min_dpi,
+        )
+        options.oversample = ns.min_dpi
+
     if mode in ('auto', 'fast'):
         backend_waraqa.ensure_available()
+
+    if mode == 'fast':
+        _warn_unsupported_safety_nets(ns, reason='with --nuqta-mode fast (Warqa only)')
 
     # fast never loads Nuqta, so its device/backend options and model files are
     # irrelevant.  auto (which may escalate) and accurate validate them.
@@ -413,6 +501,8 @@ def check_options(options) -> None:
                 '--nuqta-backend auto chose transformers, but PyTorch is not installed; '
                 'install the [torch] extra with `pip install "ocrmypdf-nuqta[torch]"`'
             )
+        if resolved == 'llamacpp':
+            _warn_unsupported_safety_nets(ns, reason='by the CPU llama.cpp backend')
         # Auto on CPU resolves to llama.cpp: runtime/model validation is deferred
         # to `_load_ocr` so configuration parsing does not require the model files.
 
@@ -453,12 +543,64 @@ def _resolve_dtype(dtype: str, device: str) -> str:
     return 'float32'
 
 
+def _warn_unsupported_safety_nets(ns: NuqtaOptions, *, reason: str) -> None:
+    """Warn once per reason when fallback/number-check flags cannot run."""
+    ignored = [
+        flag
+        for flag, value in (
+            ('--nuqta-fallback-model', ns.fallback_model),
+            ('--nuqta-number-check-model', ns.number_check_model),
+        )
+        if value
+    ]
+    if not ignored or reason in _SAFETY_NETS_WARNED:
+        return
+    _SAFETY_NETS_WARNED.add(reason)
+    log.warning(
+        '%s %s not supported %s and will be ignored; '
+        'use --nuqta-mode auto or accurate with --nuqta-backend transformers or vllm to enable them.',
+        ' and '.join(ignored),
+        'is' if len(ignored) == 1 else 'are',
+        reason,
+    )
+
+
+def _defer_number_checker(ocr) -> None:
+    """Keep ``number_check_model`` lazy on pages without numbers.
+
+    In ``nuqta-ocr`` 0.4.x, ``OCR._check_numbers`` evaluates
+    ``self.number_checker`` before checking whether any page contains numbers.
+    """
+    orig = getattr(ocr, '_check_numbers', None)
+    if orig is None:
+        return
+    try:
+        inspect.signature(orig).bind(None, None, None, None)
+    except (TypeError, ValueError) as exc:
+        log.warning(
+            'Skipping lazy number_check_model guard: unexpected OCR._check_numbers '
+            'signature (%s); leaving upstream implementation unchanged.',
+            exc,
+        )
+        return
+
+    def _lazy_check_numbers(images, pages, prompt, max_new_tokens):
+        from nuqta.text import numbers
+
+        if not any(numbers(page.text) and not page.failed for page in pages):
+            return None
+        return orig(images, pages, prompt, max_new_tokens)
+
+    ocr._check_numbers = _lazy_check_numbers
+
+
 def _load_ocr(options):
     """Import Nuqta and load the model.  Kept separate so tests can fake it."""
     ns = _ns(options)
     backend = resolve_backend_name(ns)
 
     if backend == 'llamacpp':
+        _warn_unsupported_safety_nets(ns, reason='by the CPU llama.cpp backend')
         return backend_llamacpp.create_backend(
             model=ns.model,
             llamacpp_model=ns.llamacpp_model,
@@ -472,6 +614,10 @@ def _load_ocr(options):
     kwargs: dict = {'dtype': dtype}
     if backend != 'vllm':
         kwargs['device_map'] = 'cuda:0' if device == 'cuda' else 'cpu'
+    if ns.fallback_model:
+        kwargs['fallback_model'] = ns.fallback_model
+    if ns.number_check_model:
+        kwargs['number_check_model'] = ns.number_check_model
     if device == 'cpu':
         global _CPU_WARNED
         if not _CPU_WARNED:
@@ -484,13 +630,16 @@ def _load_ocr(options):
     try:
         from nuqta import OCR
 
-        return OCR(ns.model, backend=backend, **kwargs)
+        ocr = OCR(ns.model, backend=backend, **kwargs)
     except ImportError as exc:
         extra = 'torch' if backend == 'transformers' else 'vllm'
         raise MissingDependencyError(
             f'Nuqta backend {backend} is missing a dependency; install the '
             f'[{extra}] extra with `pip install "ocrmypdf-nuqta[{extra}]"`'
         ) from exc
+    if ns.number_check_model:
+        _defer_number_checker(ocr)
+    return ocr
 
 
 def _get_model(options):
@@ -507,6 +656,8 @@ def _get_model(options):
         ns.llamacpp_mmproj,
         ns.threads,
         ns.image_max_tokens,
+        ns.fallback_model,
+        ns.number_check_model,
     )
     with _MODEL_LOCK:
         model = _MODELS.get(key)
@@ -554,16 +705,68 @@ def _reset_run_state() -> None:
     _EXPECTED_PAGES = None
 
 
+class _RecordingOCR:
+    """Proxy passed to ``nuqta.read_lines`` to retain per-line ``Page`` flags."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.pages: list = []
+
+    def read_many(self, srcs, **kwargs):
+        readings = self._inner.read_many(srcs, **kwargs)
+        for reading in readings:
+            self.pages.extend(getattr(reading, 'pages', None) or ())
+        return readings
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+def _log_nuqta_page_diagnostics(input_file, pages) -> None:
+    """Log per-page ``nuqta-ocr`` safety-net flags discarded by ``read_lines``."""
+    escalated = sum(1 for page in pages if getattr(page, 'escalated', False))
+    failed = sum(1 for page in pages if getattr(page, 'failed', False))
+    disagreements = [
+        pair
+        for page in pages
+        for pair in (getattr(page, 'numbers_disagree', None) or ())
+    ]
+    if not (escalated or failed or disagreements):
+        return
+    name = Path(input_file).name
+    if escalated:
+        log.warning(
+            'Nuqta page %s: %d line(s) escalated to fallback model',
+            name,
+            escalated,
+        )
+    if failed:
+        log.warning(
+            'Nuqta page %s: %d line(s) failed all readings (looped, counting, or empty)',
+            name,
+            failed,
+        )
+    if disagreements:
+        pairs = ', '.join(f'{ours!r} vs {theirs!r}' for ours, theirs in disagreements)
+        log.warning(
+            'Nuqta page %s: number check disagreed on %d item(s): %s',
+            name,
+            len(disagreements),
+            pairs,
+        )
+
+
 def _read_full_nuqta(input_file, options):
     """Read one page with full Nuqta (accurate mode and auto escalation)."""
     from nuqta import read_lines
 
     ocr = _get_model(options)
+    recorder = _RecordingOCR(ocr)
     ns = _ns(options)
     mode = ns.text_layer or 'as-written'
     try:
-        return read_lines(
-            ocr,
+        result = read_lines(
+            recorder,
             [str(input_file)],
             mode=mode,
             max_new_tokens=ns.max_new_tokens,
@@ -573,6 +776,8 @@ def _read_full_nuqta(input_file, options):
             'Nuqta line segmentation requires NumPy and OpenCV; '
             'install them with `pip install "ocrmypdf-nuqta[layout]"`'
         ) from exc
+    _log_nuqta_page_diagnostics(input_file, recorder.pages)
+    return result
 
 
 def _open_page_image(input_file):
