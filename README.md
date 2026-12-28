@@ -27,7 +27,7 @@ is re-read in full by Nuqta. Lines are never mixed between engines.
 
 | Item | Status |
 | --- | --- |
-| Maturity | Alpha (`0.2.0`) — see [CHANGELOG.md](CHANGELOG.md) |
+| Maturity | Alpha (`0.1.1`) — see [CHANGELOG.md](CHANGELOG.md) |
 | Scope | Single-column Arabic pages, one worker (`--jobs 1`) |
 | OCRmyPDF | `ocrmypdf>=17.13,<18` (`fpdf2` renderer; `--pdf-renderer sandwich` unsupported) |
 | Nuqta | `nuqta-ocr>=0.4.0,<0.5` (CPU llama.cpp fallback or PyTorch/vLLM) |

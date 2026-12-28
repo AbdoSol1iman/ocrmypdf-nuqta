@@ -43,7 +43,7 @@ from .words import build_hocr, set_ocr_system
 
 log = logging.getLogger(__name__)
 
-__version__ = '0.2.0'
+__version__ = '0.1.1'
 DEFAULT_MODEL = 'nuqta-0.8b'
 DEFAULT_MIN_DPI = 0
 
