@@ -1130,6 +1130,8 @@ def _generate_hocr_auto(input_file, output_hocr, output_text, options) -> None:
     fast_started = _profile_now()
     try:
         page = _read_waraqa_page(input_file, options)
+    except backend_waraqa.MissingWaraqaModelError:
+        raise
     except Exception as exc:
         _profile_record(
             'fast_reader',

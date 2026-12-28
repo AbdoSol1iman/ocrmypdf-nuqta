@@ -752,6 +752,37 @@ def test_auto_cpu_warqa_failure_does_not_escalate(tmp_path, monkeypatch, caplog,
     assert 'errors=1' in last_summary(capsys.readouterr().err)
 
 
+def test_auto_missing_waraqa_models_fails_fast_even_on_gpu(tmp_path, monkeypatch):
+    image_path = tmp_path / 'page.png'
+    page_image(image_path)
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
+    monkeypatch.setattr(
+        plugin,
+        '_load_waraqa_backend',
+        lambda opts: FakeWaraqaBackend(
+            None,
+            error=backend_waraqa.MissingWaraqaModelError(
+                'run ocrmypdf-nuqta download-model --backend waraqa'
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        plugin,
+        '_read_full_nuqta',
+        lambda input_file, opts: (_ for _ in ()).throw(
+            AssertionError('must fail fast instead of escalating to Nuqta')
+        ),
+    )
+    opts = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto'))
+    with pytest.raises(
+        backend_waraqa.MissingWaraqaModelError,
+        match=r'ocrmypdf-nuqta download-model --backend waraqa',
+    ):
+        plugin.NuqtaOcrEngine.generate_hocr(
+            image_path, tmp_path / 'm.hocr', tmp_path / 'm.txt', opts
+        )
+
+
 def test_auto_force_escalation_flag_and_env_override_cpu_guard(tmp_path, monkeypatch):
     image_path = tmp_path / 'table.png'
     page_image(image_path)
