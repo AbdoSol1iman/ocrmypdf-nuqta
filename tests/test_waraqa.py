@@ -285,3 +285,89 @@ def test_inprocess_disables_arena_and_releases_between_runs(tmp_path):
     assert rc2 == ocrmypdf.ExitCode.ok
     assert backend_waraqa._INPROCESS_MODELS is None
     assert out1.is_file() and out2.is_file()
+
+
+def test_ensure_models_fails_fast_with_download_command(monkeypatch, tmp_path):
+    cache_dir = tmp_path / 'hub'
+    monkeypatch.setenv('HF_HUB_CACHE', str(cache_dir))
+
+    with pytest.raises(
+        backend_waraqa.MissingWaraqaModelError,
+        match=r'ocrmypdf-nuqta download-model --backend waraqa',
+    ) as exc_info:
+        backend_waraqa.ensure_models()
+    assert 'models/v1.onnx' in str(exc_info.value)
+    assert 'book/layout.onnx' in str(exc_info.value)
+
+    # read_page must fail fast without starting a subprocess or downloading.
+    image = tmp_path / 'page.png'
+    Image.new('RGB', (40, 40), 'white').save(image)
+    with pytest.raises(
+        backend_waraqa.MissingWaraqaModelError,
+        match=r'ocrmypdf-nuqta download-model --backend waraqa',
+    ):
+        WaraqaBackend().read_page(image)
+
+    # _get_inprocess_models must also fail fast without calling HF download.
+    monkeypatch.setattr(backend_waraqa, '_INPROCESS_MODELS', None)
+    with pytest.raises(
+        backend_waraqa.MissingWaraqaModelError,
+        match=r'ocrmypdf-nuqta download-model --backend waraqa',
+    ):
+        backend_waraqa._get_inprocess_models()
+
+
+def test_download_models_and_cli_backend_flag(monkeypatch, tmp_path, capsys):
+    import types
+
+    from ocrmypdf_nuqta import backend_llamacpp, cli
+
+    calls = []
+
+    def fake_hf_download(repo_id, filename, **kwargs):
+        calls.append((repo_id, filename, kwargs))
+        if filename == 'book/lines.onnx' and repo_id == 'ieasybooks-org/waraqa':
+            raise RuntimeError('not in primary')
+        if filename == 'book/tables.onnx':
+            raise RuntimeError('optional missing')
+        target = tmp_path / repo_id.replace('/', '--') / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b'ok')
+        return str(target)
+
+    fake_hf = types.SimpleNamespace(hf_hub_download=fake_hf_download)
+    monkeypatch.setitem(sys.modules, 'huggingface_hub', fake_hf)
+
+    paths = backend_waraqa.download_models(tmp_path, force=True)
+    assert any(p.name == 'config.json' for p in paths)
+    assert any(p.name == 'v1.onnx' for p in paths)
+    assert any(
+        repo == 'iw4p/ketab-ocr' and fname == 'book/lines.onnx'
+        for repo, fname, _ in calls
+    )
+    assert all(kw['force_download'] is True for _, _, kw in calls)
+    assert all(kw['cache_dir'] == str(tmp_path) for _, _, kw in calls)
+    assert not any(p.name == 'tables.onnx' for p in paths)
+
+    # CLI --backend waraqa and --backend all
+    seen = []
+    monkeypatch.setattr(
+        backend_waraqa,
+        'download_models',
+        lambda target, *, force=False, log=None: seen.append(('waraqa', target, force)) or [],
+    )
+    monkeypatch.setattr(
+        backend_llamacpp,
+        'download_models',
+        lambda target, *, force=False, log=None: seen.append(('nuqta', target, force)) or [],
+    )
+    assert cli.main(['download-model', '--backend', 'waraqa']) == 0
+    assert seen == [('waraqa', None, False)]
+
+    seen.clear()
+    assert cli.main(['download-model', '--backend', 'all', '--force']) == 0
+    assert [entry[0] for entry in seen] == ['nuqta', 'waraqa']
+    assert all(entry[2] is True for entry in seen)
+    captured = capsys.readouterr().out
+    assert 'Warqa model files ready:' in captured
+    assert 'Nuqta model files ready' in captured

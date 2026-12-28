@@ -19,6 +19,7 @@ import importlib.metadata
 import importlib.util
 import inspect
 import logging
+import os
 import sys
 import threading
 import time
@@ -42,7 +43,7 @@ from .words import build_hocr, set_ocr_system
 
 log = logging.getLogger(__name__)
 
-__version__ = '0.2.0'
+__version__ = '0.1.1'
 DEFAULT_MODEL = 'nuqta-0.8b'
 DEFAULT_MIN_DPI = 0
 
@@ -133,7 +134,23 @@ class NuqtaOptions(BaseModel):
         default='auto',
         description=(
             'auto: Warqa first and whole-page Nuqta escalation when a routing '
-            'rule fires; fast: Warqa only; accurate: Nuqta only'
+            'rule fires and CUDA is available (or forced / within --nuqta-page-budget); '
+            'fast: Warqa only; accurate: Nuqta only'
+        ),
+    )
+    force_escalation: bool = Field(
+        default=False,
+        description=(
+            'Allow auto mode to escalate pages to Nuqta even without a CUDA GPU '
+            f'(also enabled via {routing.FORCE_ESCALATION_ENV}=1)'
+        ),
+    )
+    page_budget_seconds: float | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            'Optional per-page time budget in seconds; on CPU-only runs, auto '
+            f'mode escalates only when this budget is >= {routing.CPU_NUQTA_ESTIMATE_SECONDS:g} s'
         ),
     )
 
@@ -195,8 +212,9 @@ _NUQTA_VALUE_ATTRS = (
     'nuqta_number_check_model',
     'nuqta_text_layer',
     'nuqta_mode',
+    'nuqta_page_budget_seconds',
 )
-_NUQTA_BOOL_ATTRS = ('nuqta_enabled', 'nuqta_line_hocr')
+_NUQTA_BOOL_ATTRS = ('nuqta_enabled', 'nuqta_line_hocr', 'nuqta_force_escalation')
 
 
 def _is_nuqta_selected(options) -> bool:
@@ -375,7 +393,29 @@ def add_options(parser: ArgumentParser) -> None:
         choices=['auto', 'fast', 'accurate'],
         help=(
             'auto: Warqa first, whole-page Nuqta escalation when a routing rule '
-            'fires (default); fast: Warqa only; accurate: Nuqta only'
+            'fires and CUDA is available (default; stays on Warqa on CPU unless '
+            'forced or budgeted); fast: Warqa only; accurate: Nuqta only'
+        ),
+    )
+    group.add_argument(
+        '--nuqta-force-escalation',
+        dest='nuqta_force_escalation',
+        action='store_true',
+        default=None,
+        help=(
+            'allow auto mode to escalate pages to Nuqta even on CPU without CUDA '
+            f'(env: {routing.FORCE_ESCALATION_ENV}=1)'
+        ),
+    )
+    group.add_argument(
+        '--nuqta-page-budget',
+        dest='nuqta_page_budget_seconds',
+        type=float,
+        default=None,
+        metavar='SECONDS',
+        help=(
+            'per-page time budget in seconds for auto mode; on CPU, escalation '
+            f'is allowed only when SECONDS >= {routing.CPU_NUQTA_ESTIMATE_SECONDS:g}'
         ),
     )
 
@@ -1069,39 +1109,74 @@ def _escalate_page_to_nuqta(
     _print_summary()
 
 
+def _escalation_policy(options) -> tuple[bool, str]:
+    """Return ``(allowed, gate_reason)`` for auto-mode Nuqta escalation."""
+    ns = options if isinstance(options, NuqtaOptions) else _ns(options)
+    cuda_ok = (
+        ns.device != 'cpu'
+        and ns.backend != 'llamacpp'
+        and _cuda_available()
+    )
+    forced = bool(ns.force_escalation) or routing.env_force_escalation()
+    return routing.should_escalate(
+        cuda_available=cuda_ok,
+        force_escalation=forced,
+        page_budget_seconds=ns.page_budget_seconds,
+    )
+
+
 def _generate_hocr_auto(input_file, output_hocr, output_text, options) -> None:
+    page_name = Path(input_file).name
     fast_started = _profile_now()
     try:
         page = _read_waraqa_page(input_file, options)
+    except backend_waraqa.MissingWaraqaModelError:
+        raise
     except Exception as exc:
         _profile_record(
             'fast_reader',
             fast_started,
-            page=Path(input_file).name,
+            page=page_name,
             route='auto',
             error=type(exc).__name__,
         )
+        escalations = [routing.Escalation(routing.REASON_WARAQA_ERROR, str(exc))]
+        allowed, gate_reason = _escalation_policy(options)
+        if allowed:
+            log.warning(
+                'auto: page %s -> nuqta (escalated; reasons=%s; gate=%s; error=%s)',
+                page_name,
+                routing.format_reasons(escalations),
+                gate_reason,
+                exc,
+            )
+            _escalate_page_to_nuqta(
+                input_file, output_hocr, output_text, options, escalations
+            )
+            return
         log.warning(
-            'auto: Warqa failed on page %s (%s); escalating the whole page to Nuqta',
-            Path(input_file).name,
+            'auto: page %s -> error (waraqa failed and escalation disabled; reasons=%s; gate=%s; error=%s)',
+            page_name,
+            routing.format_reasons(escalations),
+            gate_reason,
             exc,
         )
-        escalations = [routing.Escalation(routing.REASON_WARAQA_ERROR, str(exc))]
-        _escalate_page_to_nuqta(
-            input_file, output_hocr, output_text, options, escalations
-        )
-        return
+        raise
     _profile_record(
-        'fast_reader', fast_started, page=Path(input_file).name, route='auto'
+        'fast_reader', fast_started, page=page_name, route='auto'
     )
 
     decision_started = _profile_now()
     image, _ = _open_page_image(input_file)
     _observation, escalations = routing.evaluate_page(page, image)
+    allowed, gate_reason = (
+        _escalation_policy(options) if escalations else (False, 'no_rule_fired')
+    )
+    will_escalate = bool(escalations) and allowed
     _profile_record(
         'escalation_decision',
         decision_started,
-        page=Path(input_file).name,
+        page=page_name,
         route='auto',
         warqa_line_count=_observation.warqa_line_count,
         detected_line_count=_observation.detected_line_count,
@@ -1109,18 +1184,30 @@ def _generate_hocr_auto(input_file, output_hocr, output_text, options) -> None:
         ink_coverage=_observation.ink_coverage,
         table_scores=list(_observation.table_scores),
         reasons=[escalation.reason for escalation in escalations],
-        escalated=bool(escalations),
+        escalation_allowed=allowed,
+        escalation_gate=gate_reason,
+        escalated=will_escalate,
     )
-    if escalations:
+    if will_escalate:
         log.info(
-            'auto: escalating page %s to Nuqta (%s)',
-            Path(input_file).name,
+            'auto: page %s -> nuqta (escalated; reasons=%s; gate=%s)',
+            page_name,
             routing.format_reasons(escalations),
+            gate_reason,
         )
         _escalate_page_to_nuqta(
             input_file, output_hocr, output_text, options, escalations
         )
         return
+    if escalations:
+        log.info(
+            'auto: page %s -> waraqa (escalation skipped; reasons=%s; gate=%s)',
+            page_name,
+            routing.format_reasons(escalations),
+            gate_reason,
+        )
+    else:
+        log.info('auto: page %s -> waraqa (reasons=none)', page_name)
 
     _ensure_page_text(page.text, input_file, 'waraqa')
     result = backend_waraqa.WaraqaResult(pages=[page])
@@ -1138,7 +1225,7 @@ def _generate_hocr_auto(input_file, output_hocr, output_text, options) -> None:
     _profile_record(
         'text_layer_writing',
         writing_started,
-        page=Path(input_file).name,
+        page=page_name,
         route='auto',
         engine='waraqa',
     )

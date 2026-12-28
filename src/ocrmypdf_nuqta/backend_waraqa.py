@@ -53,6 +53,7 @@ _INSTALL_HINT = (
 
 _WARAQA_HUB_REPO = 'ieasybooks-org/waraqa'
 _WARAQA_AUX_HUB_REPO = 'iw4p/ketab-ocr'
+_WARAQA_CONFIG_FILE = 'config.json'
 _WARAQA_REQUIRED_READER = 'models/v1.onnx'
 _WARAQA_REQUIRED_BOOK_MODELS = (
     'book/lines.onnx',
@@ -60,6 +61,8 @@ _WARAQA_REQUIRED_BOOK_MODELS = (
     'book/couplets.onnx',
     'book/english.onnx',
 )
+_WARAQA_OPTIONAL_BOOK_MODELS = ('book/tables.onnx',)
+DOWNLOAD_COMMAND = 'ocrmypdf-nuqta download-model --backend waraqa'
 _WARAQA_THREADS = 4
 _INPROCESS_MODELS: Any | None = None
 _INPROCESS_LOCK = threading.Lock()
@@ -102,16 +105,96 @@ def _hf_file_cached(cache_dir: Path, repo_id: str, filename: str) -> bool:
     return (repo_dir / 'snapshots' / revision / filename).is_file()
 
 
+def missing_model_files(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return missing required Warqa ONNX model entries for the local HF cache."""
+    target_env = os.environ if env is None else env
+    cache_dir = _hf_cache_dir(target_env)
+    missing: list[str] = []
+    if not _hf_file_cached(cache_dir, _WARAQA_HUB_REPO, _WARAQA_REQUIRED_READER):
+        missing.append(f'{_WARAQA_HUB_REPO}:{_WARAQA_REQUIRED_READER}')
+    for filename in _WARAQA_REQUIRED_BOOK_MODELS:
+        if not (
+            _hf_file_cached(cache_dir, _WARAQA_HUB_REPO, filename)
+            or _hf_file_cached(cache_dir, _WARAQA_AUX_HUB_REPO, filename)
+        ):
+            missing.append(f'{_WARAQA_HUB_REPO}:{filename}')
+    return missing
+
+
 def _models_cached(env: Mapping[str, str]) -> bool:
     """Return True when all required Waraqa ONNX files are present in the local HF cache."""
-    cache_dir = _hf_cache_dir(env)
-    if not _hf_file_cached(cache_dir, _WARAQA_HUB_REPO, _WARAQA_REQUIRED_READER):
-        return False
-    return all(
-        _hf_file_cached(cache_dir, _WARAQA_HUB_REPO, filename)
-        or _hf_file_cached(cache_dir, _WARAQA_AUX_HUB_REPO, filename)
-        for filename in _WARAQA_REQUIRED_BOOK_MODELS
+    return not missing_model_files(env)
+
+
+class MissingWaraqaModelError(MissingDependencyError):
+    """Raised when required Warqa ONNX model files are not cached locally."""
+
+
+def ensure_models(env: Mapping[str, str] | None = None) -> None:
+    """Fail fast when required Warqa ONNX weights are missing locally."""
+    target_env = os.environ if env is None else env
+    missing = missing_model_files(target_env)
+    if not missing:
+        return
+    cache_dir = _hf_cache_dir(target_env)
+    listed = '\n  '.join(missing)
+    raise MissingWaraqaModelError(
+        'Warqa ONNX model files are missing from the Hugging Face cache '
+        f'({cache_dir}):\n  {listed}\n'
+        'Download them once before running OCR with:\n'
+        f'    {DOWNLOAD_COMMAND}'
     )
+
+
+def download_models(
+    cache_dir: Path | None = None,
+    *,
+    force: bool = False,
+    log: Any = None,
+) -> list[Path]:
+    """Download Warqa ONNX model files into the Hugging Face Hub cache."""
+    from huggingface_hub import hf_hub_download
+
+    emit = log or (lambda _message: None)
+    kwargs: dict[str, Any] = {'force_download': force}
+    if cache_dir is not None:
+        kwargs['cache_dir'] = str(Path(cache_dir).expanduser())
+
+    def _fetch(filename: str, *, allow_aux: bool = False, optional: bool = False) -> Path | None:
+        try:
+            emit(f'{_WARAQA_HUB_REPO}: {filename}')
+            return Path(hf_hub_download(_WARAQA_HUB_REPO, filename, **kwargs))
+        except Exception as exc:
+            if allow_aux:
+                try:
+                    emit(f'{_WARAQA_AUX_HUB_REPO}: {filename} (fallback)')
+                    return Path(hf_hub_download(_WARAQA_AUX_HUB_REPO, filename, **kwargs))
+                except Exception:
+                    if optional:
+                        emit(f'{filename}: optional file unavailable, skipping')
+                        return None
+                    raise
+            if optional:
+                emit(f'{filename}: optional file unavailable, skipping ({exc})')
+                return None
+            raise
+
+    paths: list[Path] = []
+    config_path = _fetch(_WARAQA_CONFIG_FILE)
+    if config_path is not None:
+        paths.append(config_path)
+    reader_path = _fetch(_WARAQA_REQUIRED_READER)
+    if reader_path is not None:
+        paths.append(reader_path)
+    for filename in _WARAQA_REQUIRED_BOOK_MODELS:
+        downloaded = _fetch(filename, allow_aux=True)
+        if downloaded is not None:
+            paths.append(downloaded)
+    for filename in _WARAQA_OPTIONAL_BOOK_MODELS:
+        downloaded = _fetch(filename, allow_aux=True, optional=True)
+        if downloaded is not None:
+            paths.append(downloaded)
+    return paths
 
 
 class WaraqaError(RuntimeError):
@@ -318,6 +401,7 @@ def _get_inprocess_models() -> Any:
     with _INPROCESS_LOCK:
         if _INPROCESS_MODELS is not None:
             return _INPROCESS_MODELS
+        ensure_models(os.environ)
         _apply_waraqa_env(os.environ)
         started = _profile_now()
         ort = None
@@ -403,12 +487,14 @@ class WaraqaBackend:
             return [sys.executable, '-c', _WARAQA_THREADED_CLI]
         return command
 
-    def _use_inprocess(self) -> bool:
+    def _uses_default_command(self) -> bool:
         return (
             self._command is None
             and type(self)._command_line is WaraqaBackend._command_line
-            and _inprocess_available()
         )
+
+    def _use_inprocess(self) -> bool:
+        return self._uses_default_command() and _inprocess_available()
 
     def _subprocess_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -476,6 +562,8 @@ class WaraqaBackend:
             raise FileNotFoundError(f'No such page image: {image_path}')
 
         started = time.perf_counter()
+        if self._uses_default_command():
+            ensure_models(os.environ)
         with tempfile.TemporaryDirectory(prefix='ocrmypdf-nuqta-waraqa-') as tmp:
             outdir = Path(tmp)
             if self._use_inprocess():

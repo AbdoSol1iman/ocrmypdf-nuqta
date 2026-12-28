@@ -165,3 +165,68 @@ so the README does not claim numbers that are not written down anywhere.
     runtime=llama-mtmd-cli; model=nuqta-ocr-0.8b-Q4_K_M.gguf; quant=Q4_K_M;
     mode=auto; waraqa=0.1.2]; pages=000001_ocr:nuqta(escalated:table_detected)`
   - `pdftotext` extracted 8 non-empty lines covering the table rows.
+
+## 2026-12-28 — Whole-document CPU end-to-end run (exact JabRef command, 41 pages)
+
+- Host: AMD Ryzen 5 2400G (4 physical cores / 8 threads), 15 GB RAM, no GPU;
+  Linux `6.19.10-300.fc44.x86_64`.
+- Software: Python 3.14.3, OCRmyPDF 17.15.1, `waraqa` 0.1.2, `nuqta-ocr` 0.4.0,
+  plugin branch `feat/jabref-safe` at commit `c04affc` (before Step 4 reverted
+  the version string from `0.2.0` to `0.1.1`). Warqa ONNX models were
+  pre-cached in `~/.cache/huggingface/hub`; `llama-mtmd-cli` was not on `PATH`
+  (CPU auto mode does not load Nuqta).
+- Input: 41-page single-column Arabic book *أمراض القلوب وشفاؤها*
+  (`أمراض القلوب وشفاؤها_42392_Foulabook.com_.pdf`, originally containing an
+  embedded Word text layer on 40 of 41 pages), rasterized to an image-only PDF
+  so `--skip-text` actually OCRs every page:
+
+  ```bash
+  pdftoppm -png -r 200 "أمراض القلوب وشفاؤها_42392_Foulabook.com_.pdf" p
+  img2pdf p-*.png -o in41.pdf
+  ```
+
+  `in41.pdf`: 41 pages, `368.64 × 672.12 pts` (200 DPI), `13,021,813` bytes,
+  0 embedded text (`pdftotext` returned 41 form feeds only).
+- Command (exact JabRef flags, measured with `/usr/bin/time` and opt-in
+  `NUQTA_PROFILE=1` per-page instrumentation):
+
+  ```bash
+  NUQTA_PROFILE=1 NUQTA_PROFILE_OUT=profile.jsonl \
+  /usr/bin/time -f 'WALL=%e USER=%U SYS=%S MAXRSS=%M' \
+    ocrmypdf --skip-text --ocr-engine nuqta -l ara in41.pdf out41.pdf
+  ```
+
+- **Overall result (target: under 600 s for JabRef `OcrUtils.TIMEOUT_MINS = 10`):**
+  - Exit code: `0`
+  - Wall time: **`204.80 s`** (3 min 24.8 s — **2.9× under 600 s**)
+  - Mean end-to-end wall time per page: **`5.00 s/page`** (`204.80 / 41`, ~12.0 pages/min)
+  - CPU / peak RSS: `USER=676.03 s`, `SYS=45.70 s`, `MAXRSS=898,856 KB` (~878 MB)
+  - Output: `out41.pdf` (`13,171,687` bytes, PDF/A-2b), `pdftotext` extracted
+    non-empty text on **41 / 41 pages** (`57,216` characters).
+- **Routing / escalation counts:**
+  - stderr summary:
+    `nuqta routing summary: pages=41 fast=41 escalated=0 errors=0 reasons=none`
+  - **2 pages fired routing rules and would have escalated under the old CPU
+    default** (both stayed on Warqa via `gate=cpu_no_cuda`):
+    - `000001_ocr.png`: `low_text_volume,line_count_shortfall`
+      (47 Warqa chars, 7 Warqa lines, 12 detected lines)
+    - `000041_ocr.png`: `low_text_volume`
+      (7 Warqa chars, 3 Warqa lines, 2 detected lines)
+  - Without the Step 1 CPU escalation guard, those two pages would have
+    triggered CPU Nuqta (534–920 s/page each), exceeding JabRef's 600 s timeout.
+- **Stage breakdown (`profile.jsonl`):**
+
+  | Stage | n | Total | Mean | Median | p95 | Min | Max |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `waraqa_model_load` | 1 | 1.77 s | 1.77 s | 1.77 s | 1.77 s | 1.77 s | 1.77 s |
+  | `waraqa_inprocess` | 41 | 189.11 s | 4.61 s | 4.64 s | 5.95 s | 1.84 s | 6.21 s |
+  | `fast_reader` | 41 | 190.95 s | 4.66 s | 4.65 s | 5.96 s | 1.84 s | 6.28 s |
+  | `escalation_decision` | 41 | 4.04 s | 0.10 s | 0.09 s | 0.14 s | 0.08 s | 0.18 s |
+  | `line_detection` | 41 | 3.04 s | 0.07 s | 0.07 s | 0.11 s | 0.06 s | 0.14 s |
+  | `ink_coverage` | 41 | 0.17 s | 0.00 s | 0.00 s | 0.01 s | 0.00 s | 0.01 s |
+  | `text_layer_writing` | 41 | 0.25 s | 0.01 s | 0.01 s | 0.01 s | 0.00 s | 0.02 s |
+  | `hocr_parsing` | 1 | 0.13 s | 0.13 s | 0.13 s | 0.13 s | 0.13 s | 0.13 s |
+  | `hocr_to_pdf_render` | 1 | 3.21 s | 3.21 s | 3.21 s | 3.21 s | 3.21 s | 3.21 s |
+  | `pdf_postprocess` | 1 | 0.97 s | 0.97 s | 0.97 s | 0.97 s | 0.97 s | 0.97 s |
+  | `pdf_finalize` | 1 | 3.36 s | 3.36 s | 3.36 s | 3.36 s | 3.36 s | 3.36 s |
+  | `pdf_save` | 6 | 0.11 s | 0.02 s | 0.02 s | 0.02 s | 0.01 s | 0.02 s |

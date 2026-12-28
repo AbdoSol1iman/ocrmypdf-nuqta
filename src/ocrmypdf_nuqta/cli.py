@@ -5,7 +5,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import backend_llamacpp
+from . import backend_llamacpp, backend_waraqa
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -17,18 +17,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     download = subparsers.add_parser(
         "download-model",
-        help="download the Nuqta 0.8B Q4_K_M GGUF and mmproj f16 files",
+        help="download model files for Nuqta GGUF and/or Warqa ONNX backends",
         description=(
-            "Download the 0.8B Nuqta GGUF model and mmproj f16 projector used by "
-            "the llama.cpp backend into ~/.cache/ocrmypdf-nuqta/ (or --cache-dir). "
-            "Downloads are resumable and verified by size and SHA-256."
+            "Pre-download OCR model weights so OCR runs never spend time or fail "
+            "on network downloads. Defaults to the Nuqta 0.8B GGUF + mmproj files "
+            "(~/.cache/ocrmypdf-nuqta/); pass --backend waraqa for Warqa ONNX "
+            "weights (Hugging Face cache) or --backend all for both."
         ),
+    )
+    download.add_argument(
+        "--backend",
+        choices=("nuqta", "waraqa", "all"),
+        default="nuqta",
+        help="which backend's model weights to download (default: nuqta)",
     )
     download.add_argument(
         "--cache-dir",
         type=Path,
         default=None,
-        help="destination directory (default: ~/.cache/ocrmypdf-nuqta)",
+        help=(
+            "destination directory (default: ~/.cache/ocrmypdf-nuqta for nuqta, "
+            "Hugging Face Hub cache for waraqa)"
+        ),
     )
     download.add_argument(
         "--force",
@@ -43,23 +53,37 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "download-model":
-        target = (
-            Path(args.cache_dir).expanduser()
-            if args.cache_dir is not None
-            else backend_llamacpp.cache_dir()
+        backends = ("nuqta", "waraqa") if args.backend == "all" else (args.backend,)
+        custom_cache = (
+            Path(args.cache_dir).expanduser() if args.cache_dir is not None else None
         )
         try:
-            paths = backend_llamacpp.download_models(
-                target,
-                force=args.force,
-                log=print,
-            )
+            if "nuqta" in backends:
+                target = (
+                    custom_cache
+                    if custom_cache is not None
+                    else backend_llamacpp.cache_dir()
+                )
+                paths = backend_llamacpp.download_models(
+                    target,
+                    force=args.force,
+                    log=print,
+                )
+                print(f"Nuqta model files ready in {target}:")
+                for path in paths:
+                    print(f"  {path}")
+            if "waraqa" in backends:
+                waraqa_paths = backend_waraqa.download_models(
+                    custom_cache,
+                    force=args.force,
+                    log=print,
+                )
+                print("Warqa model files ready:")
+                for path in waraqa_paths:
+                    print(f"  {path}")
         except Exception as exc:  # noqa: BLE001 - returned as a CLI error
             print(f"ocrmypdf-nuqta: model download failed: {exc}", file=sys.stderr)
             return 1
-        print(f"Nuqta model files ready in {target}:")
-        for path in paths:
-            print(f"  {path}")
         return 0
 
     parser.print_help()

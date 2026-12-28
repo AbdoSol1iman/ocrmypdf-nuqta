@@ -212,6 +212,7 @@ def test_auto_mocked_empty_warqa_escalates_to_nuqta(tmp_path, monkeypatch, capsy
         nuqta_calls.append(input_file)
         return nuqta_result('نص نُقطة للصفحة')
 
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
     monkeypatch.setattr(plugin, '_load_waraqa_backend', lambda opts: backend)
     monkeypatch.setattr(plugin, '_read_full_nuqta', fake_nuqta)
     monkeypatch.setattr(routing, 'detected_line_count', lambda image: 4)
@@ -247,6 +248,7 @@ def test_auto_table_page_goes_straight_to_nuqta(tmp_path, monkeypatch, capsys):
         nuqta_calls.append(input_file)
         return nuqta_result('جدول نُقطة')
 
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
     monkeypatch.setattr(plugin, '_load_waraqa_backend', lambda opts: backend)
     monkeypatch.setattr(plugin, '_read_full_nuqta', fake_nuqta)
     monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
@@ -269,6 +271,7 @@ def test_auto_warqa_failure_escalates_with_named_reason(tmp_path, monkeypatch, c
     image_path = tmp_path / 'broken.png'
     page_image(image_path)
     backend = FakeWaraqaBackend(None, error=RuntimeError('warqa crashed'))
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
     monkeypatch.setattr(plugin, '_load_waraqa_backend', lambda opts: backend)
     monkeypatch.setattr(
         plugin,
@@ -345,6 +348,7 @@ def test_auto_empty_nuqta_after_escalation_fails_at_end_of_document(
 ):
     image_path = tmp_path / 'page.png'
     page_image(image_path)
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
     monkeypatch.setattr(
         plugin, '_load_waraqa_backend', lambda opts: FakeWaraqaBackend(empty_page())
     )
@@ -366,6 +370,7 @@ def test_run_summary_and_pdf_metadata_accumulate_per_page(
 ):
     pages = {'page1.png': normal_page(), 'page2.png': table_page()}
     backend = FakeWaraqaBackend(lambda path: pages[path.name])
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
     monkeypatch.setattr(plugin, '_load_waraqa_backend', lambda opts: backend)
     monkeypatch.setattr(
         plugin,
@@ -445,6 +450,7 @@ def test_partial_empty_document_warns_once_and_keeps_exit_code_zero(
             output_pdf,
             ocr_engine='nuqta',
             nuqta_mode='auto',
+            nuqta_force_escalation=True,
             language=['ara'],
             output_type='pdf',
             jobs=1,
@@ -493,6 +499,7 @@ def test_all_empty_document_fails_loudly_without_writing_pdf(
                 output_pdf,
                 ocr_engine='nuqta',
                 nuqta_mode='auto',
+                nuqta_force_escalation=True,
                 language=['ara'],
                 output_type='pdf',
                 jobs=1,
@@ -521,6 +528,7 @@ def test_auto_empty_warqa_then_nuqta_success_keeps_empty_counter_zero(
 ):
     image_path = tmp_path / 'page.png'
     page_image(image_path)
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
     monkeypatch.setattr(
         plugin, '_load_waraqa_backend', lambda opts: FakeWaraqaBackend(empty_page())
     )
@@ -596,6 +604,7 @@ def test_fast_mode_partial_empty_reports_waraqa_engine_name(
         '000001_ocr.png': normal_page(),
         '000002_ocr.png': empty_page(),
     }
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
     monkeypatch.setattr(backend_waraqa, 'ensure_available', lambda: None)
     monkeypatch.setattr(
         plugin,
@@ -632,6 +641,7 @@ def test_auto_escalation_backend_load_failure_is_counted_with_reason(
 ):
     image_path = tmp_path / 'table.png'
     page_image(image_path)
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
     monkeypatch.setattr(
         plugin, '_load_waraqa_backend', lambda opts: FakeWaraqaBackend(table_page())
     )
@@ -659,3 +669,209 @@ def test_auto_escalation_backend_load_failure_is_counted_with_reason(
     assert plugin._RUN_STATS.pages == 1
     assert plugin._RUN_STATS.escalated == 1
     assert plugin._RUN_STATS.errors == 1
+
+
+def test_auto_cpu_stays_on_warqa_and_logs_routing_reason_for_every_page(
+    tmp_path, monkeypatch, capsys, caplog
+):
+    normal_path = tmp_path / 'normal.png'
+    table_path = tmp_path / 'table.png'
+    page_image(normal_path)
+    page_image(table_path)
+    pages = {'normal.png': normal_page(), 'table.png': table_page()}
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: False)
+    monkeypatch.delenv(routing.FORCE_ESCALATION_ENV, raising=False)
+    monkeypatch.setattr(
+        plugin,
+        '_load_waraqa_backend',
+        lambda opts: FakeWaraqaBackend(lambda path: pages[path.name]),
+    )
+    monkeypatch.setattr(
+        plugin,
+        '_read_full_nuqta',
+        lambda input_file, opts: (_ for _ in ()).throw(
+            AssertionError('Nuqta must not run on CPU auto mode')
+        ),
+    )
+    monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
+    monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.05)
+
+    opts = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto'))
+    with caplog.at_level(logging.INFO, logger='ocrmypdf_nuqta'):
+        plugin.NuqtaOcrEngine.generate_hocr(
+            normal_path, tmp_path / 'n.hocr', tmp_path / 'n.txt', opts
+        )
+        plugin.NuqtaOcrEngine.generate_hocr(
+            table_path, tmp_path / 't.hocr', tmp_path / 't.txt', opts
+        )
+
+    assert [line.get('ocr-engine') for line in hocr_lines(tmp_path / 't.hocr')] == [
+        'waraqa'
+    ] * 3
+    summary = last_summary(capsys.readouterr().err)
+    assert summary == (
+        'nuqta routing summary: pages=2 fast=2 escalated=0 errors=0 reasons=none'
+    )
+    messages = [r.getMessage() for r in caplog.records if r.name == 'ocrmypdf_nuqta']
+    assert any('normal.png -> waraqa (reasons=none)' in m for m in messages)
+    assert any(
+        'table.png -> waraqa (escalation skipped; reasons=table_detected; gate=cpu_no_cuda)' in m
+        for m in messages
+    )
+
+
+def test_auto_cpu_warqa_failure_does_not_escalate(tmp_path, monkeypatch, caplog, capsys):
+    image_path = tmp_path / 'broken.png'
+    page_image(image_path)
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: False)
+    monkeypatch.delenv(routing.FORCE_ESCALATION_ENV, raising=False)
+    monkeypatch.setattr(
+        plugin,
+        '_load_waraqa_backend',
+        lambda opts: FakeWaraqaBackend(None, error=RuntimeError('warqa crashed')),
+    )
+    monkeypatch.setattr(
+        plugin,
+        '_read_full_nuqta',
+        lambda input_file, opts: (_ for _ in ()).throw(
+            AssertionError('Nuqta must not run on CPU auto mode')
+        ),
+    )
+
+    opts = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto'))
+    with caplog.at_level(logging.WARNING, logger='ocrmypdf_nuqta'):
+        with pytest.raises(RuntimeError, match='warqa crashed'):
+            plugin.NuqtaOcrEngine.generate_hocr(
+                image_path, tmp_path / 'b.hocr', tmp_path / 'b.txt', opts
+            )
+
+    assert any(
+        'escalation disabled; reasons=waraqa_error; gate=cpu_no_cuda' in r.getMessage()
+        for r in caplog.records
+    )
+    assert 'errors=1' in last_summary(capsys.readouterr().err)
+
+
+def test_auto_missing_waraqa_models_fails_fast_even_on_gpu(tmp_path, monkeypatch):
+    image_path = tmp_path / 'page.png'
+    page_image(image_path)
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
+    monkeypatch.setattr(
+        plugin,
+        '_load_waraqa_backend',
+        lambda opts: FakeWaraqaBackend(
+            None,
+            error=backend_waraqa.MissingWaraqaModelError(
+                'run ocrmypdf-nuqta download-model --backend waraqa'
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        plugin,
+        '_read_full_nuqta',
+        lambda input_file, opts: (_ for _ in ()).throw(
+            AssertionError('must fail fast instead of escalating to Nuqta')
+        ),
+    )
+    opts = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto'))
+    with pytest.raises(
+        backend_waraqa.MissingWaraqaModelError,
+        match=r'ocrmypdf-nuqta download-model --backend waraqa',
+    ):
+        plugin.NuqtaOcrEngine.generate_hocr(
+            image_path, tmp_path / 'm.hocr', tmp_path / 'm.txt', opts
+        )
+
+
+def test_auto_force_escalation_flag_and_env_override_cpu_guard(tmp_path, monkeypatch):
+    image_path = tmp_path / 'table.png'
+    page_image(image_path)
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: False)
+    monkeypatch.setattr(
+        plugin, '_load_waraqa_backend', lambda opts: FakeWaraqaBackend(table_page())
+    )
+    monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
+    monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.05)
+
+    nuqta_calls = []
+
+    def fake_nuqta(input_file, opts):
+        nuqta_calls.append(input_file)
+        return nuqta_result('جدول نُقطة')
+
+    monkeypatch.setattr(plugin, '_read_full_nuqta', fake_nuqta)
+
+    # CLI / option switch
+    opts_cli, _ = get_options_and_plugins(
+        ['--nuqta-force-escalation', 'in.pdf', 'out.pdf']
+    )
+    assert opts_cli.nuqta.force_escalation is True
+    plugin.NuqtaOcrEngine.generate_hocr(
+        image_path, tmp_path / 'f1.hocr', tmp_path / 'f1.txt', opts_cli
+    )
+    assert len(nuqta_calls) == 1
+
+    # Environment variable switch
+    monkeypatch.setenv(routing.FORCE_ESCALATION_ENV, '1')
+    opts_env = options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto'))
+    plugin.NuqtaOcrEngine.generate_hocr(
+        image_path, tmp_path / 'f2.hocr', tmp_path / 'f2.txt', opts_env
+    )
+    assert len(nuqta_calls) == 2
+
+
+def test_auto_page_budget_and_explicit_cpu_device_gate_escalation(
+    tmp_path, monkeypatch, caplog
+):
+    image_path = tmp_path / 'table.png'
+    page_image(image_path)
+    monkeypatch.delenv(routing.FORCE_ESCALATION_ENV, raising=False)
+    monkeypatch.setattr(
+        plugin, '_load_waraqa_backend', lambda opts: FakeWaraqaBackend(table_page())
+    )
+    monkeypatch.setattr(routing, 'detected_line_count', lambda image: 3)
+    monkeypatch.setattr(routing, 'ink_coverage', lambda image: 0.05)
+
+    nuqta_calls = []
+    monkeypatch.setattr(
+        plugin,
+        '_read_full_nuqta',
+        lambda input_file, opts: nuqta_calls.append(input_file) or nuqta_result('جدول'),
+    )
+
+    # Small budget on CPU stays on Warqa
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: False)
+    opts_small, _ = get_options_and_plugins(
+        ['--nuqta-page-budget', '600', 'in.pdf', 'out.pdf']
+    )
+    assert opts_small.nuqta.page_budget_seconds == 600.0
+    plugin.NuqtaOcrEngine.generate_hocr(
+        image_path, tmp_path / 'b1.hocr', tmp_path / 'b1.txt', opts_small
+    )
+    assert nuqta_calls == []
+
+    # Sufficient budget on CPU allows escalation
+    opts_big, _ = get_options_and_plugins(
+        ['--nuqta-page-budget', '1000', 'in.pdf', 'out.pdf']
+    )
+    plugin.NuqtaOcrEngine.generate_hocr(
+        image_path, tmp_path / 'b2.hocr', tmp_path / 'b2.txt', opts_big
+    )
+    assert len(nuqta_calls) == 1
+
+    # Explicit --nuqta-device cpu or --nuqta-backend llamacpp blocks CUDA escalation
+    monkeypatch.setattr(plugin, '_cuda_available', lambda: True)
+    with caplog.at_level(logging.INFO, logger='ocrmypdf_nuqta'):
+        plugin.NuqtaOcrEngine.generate_hocr(
+            image_path,
+            tmp_path / 'b3.hocr',
+            tmp_path / 'b3.txt',
+            options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto', device='cpu')),
+        )
+        plugin.NuqtaOcrEngine.generate_hocr(
+            image_path,
+            tmp_path / 'b4.hocr',
+            tmp_path / 'b4.txt',
+            options(nuqta=plugin.NuqtaOptions(enabled=True, mode='auto', backend='llamacpp')),
+        )
+    assert len(nuqta_calls) == 1
