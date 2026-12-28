@@ -497,6 +497,55 @@ For multi-page VRAM sampling and per-page auditing, see
   (mode dispatch, escalation, table routing, summary/provenance and empty-page
   errors), `test_plugin.py`, `test_llamacpp.py`, `test_words.py`.
 
+## Using with JabRef
+
+JabRef invokes OCRmyPDF with a 10-minute per-file timeout
+(`OcrUtils.TIMEOUT_MINS = 10`) and the command:
+
+```bash
+ocrmypdf --skip-text --ocr-engine nuqta -l ara in.pdf out.pdf
+```
+
+Before running OCR through JabRef, pre-download the model weights so the
+download does not consume the 10-minute budget (missing weights fail fast
+instead of downloading during OCR):
+
+```bash
+# Required for Warqa (fast first pass in default auto mode):
+ocrmypdf-nuqta download-model --backend waraqa
+# Optional, for GPU/forced CPU Nuqta escalation or accurate mode:
+ocrmypdf-nuqta download-model --backend nuqta
+# Or download both:
+ocrmypdf-nuqta download-model --backend all
+```
+
+On CPU-only machines (no CUDA GPU), the default `auto` mode stays on Warqa for
+the whole document instead of escalating to Nuqta (534–920 s/page on CPU), and
+logs the routing reason for every page. Pass `--nuqta-force-escalation` (or set
+`OCRMYPDF_NUQTA_FORCE_ESCALATION=1`) or `--nuqta-page-budget SECONDS` (when
+`SECONDS >= 920`) to opt back into CPU escalation. On CUDA GPUs, `auto`
+escalation keeps its normal behavior.
+
+Measured end-to-end with the exact JabRef command above on a 41-page
+single-column Arabic book rasterized at 200 DPI (AMD Ryzen 5 2400G, CPU only,
+models pre-cached): **`204.80 s` wall time** (`5.00 s/page`, `41 fast`,
+`0 escalated`, `0 errors`, 2 pages kept on Warqa via `gate=cpu_no_cuda`) —
+see [MEASUREMENTS.md](MEASUREMENTS.md).
+
+### JabRef limits
+
+- **Single-column Arabic pages only:** line segmentation uses a horizontal
+  projection profile; two-column pages are read across columns rather than
+  down.
+- **Tested on Linux only:** Windows and macOS are untested.
+- **Unvocalized search misses vocalized text:** the text layer defaults to
+  `as-written`, so unvocalized search queries will not match vocalized text
+  (pass `--nuqta-text-layer bare` if unvocalized search recall matters more
+  than diacritics).
+- **No whole-document benchmark before this run:** prior real-model
+  measurements covered only 1–3 pages; the 41-page CPU run recorded in
+  [MEASUREMENTS.md](MEASUREMENTS.md) is the first whole-document benchmark.
+
 ## Limitations
 
 - **Single-column Arabic pages:** Nuqta's line segmentation uses a horizontal
@@ -521,8 +570,11 @@ For multi-page VRAM sampling and per-page auditing, see
   OCRmyPDF warns and writes an invisible text layer that remains searchable and
   copyable but appears blank when highlighted; installing the `NotoSansArabic`
   font family fixes rendering.
-- **First-use download:** Warqa downloads its ONNX models on first use, so the
-  first run needs network access and extra time.
+- **Pre-downloaded models:** Warqa ONNX weights and Nuqta GGUF weights must be
+  fetched before running OCR with
+  `ocrmypdf-nuqta download-model --backend waraqa` (or `--backend nuqta` /
+  `--backend all`); OCR fails fast if weights are missing instead of
+  downloading silently.
 
 ## How this plugin was built
 
