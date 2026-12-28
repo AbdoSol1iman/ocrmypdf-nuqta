@@ -487,12 +487,14 @@ class WaraqaBackend:
             return [sys.executable, '-c', _WARAQA_THREADED_CLI]
         return command
 
-    def _use_inprocess(self) -> bool:
+    def _uses_default_command(self) -> bool:
         return (
             self._command is None
             and type(self)._command_line is WaraqaBackend._command_line
-            and _inprocess_available()
         )
+
+    def _use_inprocess(self) -> bool:
+        return self._uses_default_command() and _inprocess_available()
 
     def _subprocess_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -560,7 +562,7 @@ class WaraqaBackend:
             raise FileNotFoundError(f'No such page image: {image_path}')
 
         started = time.perf_counter()
-        if self._command is None:
+        if self._uses_default_command():
             ensure_models(os.environ)
         with tempfile.TemporaryDirectory(prefix='ocrmypdf-nuqta-waraqa-') as tmp:
             outdir = Path(tmp)
