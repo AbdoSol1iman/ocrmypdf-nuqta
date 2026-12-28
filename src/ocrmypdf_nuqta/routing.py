@@ -11,6 +11,7 @@ re-read in full by Nuqta; line crops are never mixed between engines.
 from __future__ import annotations
 
 import logging
+import os
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable
@@ -26,6 +27,15 @@ REASON_EMPTY_TEXT = 'empty_text_on_inked_page'
 REASON_TABLE = 'table_detected'
 REASON_LINE_SHORTFALL = 'line_count_shortfall'
 REASON_WARAQA_ERROR = 'waraqa_error'
+
+# Upper bound of measured CPU Nuqta page runtime (534-920 s/page in
+# MEASUREMENTS.md).  On CPU without CUDA, auto mode escalates only when an
+# explicit per-page time budget is at least this large or escalation is forced.
+CPU_NUQTA_ESTIMATE_SECONDS = 920.0
+
+FORCE_ESCALATION_ENV = 'OCRMYPDF_NUQTA_FORCE_ESCALATION'
+
+_TRUTHY_ENV_VALUES = frozenset({'1', 'true', 'yes', 'on'})
 
 REASON_NAMES = (
     REASON_LOW_TEXT_VOLUME,
@@ -274,6 +284,44 @@ def evaluate_page(
         ink_coverage=ink_coverage(image),
     )
     return observation, decide(observation, config)
+
+
+def env_force_escalation(environ: Any = None) -> bool:
+    """Return True when ``OCRMYPDF_NUQTA_FORCE_ESCALATION`` is set to a truthy value."""
+    env = os.environ if environ is None else environ
+    value = str(env.get(FORCE_ESCALATION_ENV, '') or '').strip().lower()
+    return value in _TRUTHY_ENV_VALUES
+
+
+def should_escalate(
+    *,
+    cuda_available: bool,
+    force_escalation: bool = False,
+    page_budget_seconds: float | None = None,
+    cpu_estimate_seconds: float = CPU_NUQTA_ESTIMATE_SECONDS,
+) -> tuple[bool, str]:
+    """Return ``(allowed, gate_reason)`` for auto-mode escalation to Nuqta.
+
+    On CUDA GPUs, auto escalation stays enabled as before.  On CPU-only runs
+    (where Nuqta takes 534-920 s/page, exceeding JabRef's 10-minute file
+    timeout), escalation is suppressed unless explicitly forced or covered by
+    an explicit per-page time budget.
+    """
+    if cuda_available:
+        return True, 'cuda_available'
+    if force_escalation:
+        return True, 'forced'
+    if page_budget_seconds is not None:
+        if page_budget_seconds >= cpu_estimate_seconds:
+            return (
+                True,
+                f'page_budget_allows({page_budget_seconds:g}s>={cpu_estimate_seconds:g}s)',
+            )
+        return (
+            False,
+            f'cpu_no_cuda_budget_exceeded({page_budget_seconds:g}s<{cpu_estimate_seconds:g}s)',
+        )
+    return False, 'cpu_no_cuda'
 
 
 def format_reasons(escalations: Iterable[Escalation]) -> str:

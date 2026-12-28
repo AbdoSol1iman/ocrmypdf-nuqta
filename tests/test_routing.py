@@ -193,3 +193,34 @@ def test_run_stats_tracks_pages_fast_escalated_reasons_and_errors():
     assert 'errors=1' in line
     assert 'table_detected:2' in line
     assert 'line_count_shortfall:1' in line
+
+
+def test_should_escalate_cpu_gpu_force_and_budget():
+    assert routing.should_escalate(cuda_available=True) == (True, 'cuda_available')
+    assert routing.should_escalate(cuda_available=False) == (False, 'cpu_no_cuda')
+    assert routing.should_escalate(cuda_available=False, force_escalation=True) == (
+        True,
+        'forced',
+    )
+
+    allowed, reason = routing.should_escalate(
+        cuda_available=False, page_budget_seconds=600.0
+    )
+    assert allowed is False
+    assert 'cpu_no_cuda_budget_exceeded' in reason
+    assert '600s' in reason
+
+    allowed, reason = routing.should_escalate(
+        cuda_available=False,
+        page_budget_seconds=routing.CPU_NUQTA_ESTIMATE_SECONDS,
+    )
+    assert allowed is True
+    assert 'page_budget_allows' in reason
+
+
+def test_env_force_escalation_values():
+    for truthy in ('1', 'true', 'TRUE', 'yes', 'on', ' Yes '):
+        assert routing.env_force_escalation({routing.FORCE_ESCALATION_ENV: truthy}) is True
+    for falsy in ('', '0', 'false', 'no', 'off'):
+        assert routing.env_force_escalation({routing.FORCE_ESCALATION_ENV: falsy}) is False
+    assert routing.env_force_escalation({}) is False
